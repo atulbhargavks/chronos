@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>CHRONOS tests</title></head>
+<body>
+  <pre id="out">Running…</pre>
+  <script type="module">
+    import { cases } from "./harness.js";
+    import "./state.test.js";
+    import "./app.test.js";
+    const lines = [];
+    let failed = 0;
+    for (const { name, fn } of cases) {
+      try {
+        await fn();
+        lines.push(`PASS ${name}`);
+      } catch (err) {
+        failed++;
+        lines.push(`FAIL ${name}\n     ${err.message}`);
+      }
+    }
+    lines.unshift(`${cases.length - failed}/${cases.length} passed, ${failed} failed`, "");
+    document.getElementById("out").textContent = lines.join("\n");
+  </script>
+</body>
+</html>

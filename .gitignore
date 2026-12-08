@@ -1,0 +1,19 @@
+# Packaged builds and signing keys
+*.crx
+*.pem
+*.zip
+dist/
+
+# Dependencies (if a build step is added later)
+node_modules/
+
+# Environment and secrets
+.env
+.env.*
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

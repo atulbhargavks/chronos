@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>CHRONOS demo (fake browser)</title></head>
+<body>
+<script type="module">
+  import { fakeChrome } from "./fake-chrome.js";
+  import { createApp } from "../core/app.js";
+  import { memoryDb } from "../core/db.js";
+
+  const f = fakeChrome();
+  let clock = new Date(2026, 11, 7, 9, 0).getTime();
+  const app = createApp(f.chrome, memoryDb(), { now: () => (clock += 60000) });
+  const [first, second] = f.open("https://docs.claude.com/code", "https://example.com/guide", "https://example.com/project");
+  await app.sync();
+  f.activate(second.id);
+  await app.sync();
+  const extra = f.addTab(f.windows[0], "https://github.com/example/chronos");
+  await app.sync();
+  f.close(first.id);
+  await app.sync();
+  f.addTab(f.windows[0], "https://developer.chrome.com/extensions");
+  await app.sync();
+  await app.handle({ type: "createWorkspace", name: "Claude Code research", keys: (await app.handle({ type: "overview" })).data.open.slice(0, 2).map((t) => t.key) });
+  await app.handle({ type: "checkpoint", name: "Before lunch" });
+  // Lets the demo announce tab changes the way Chrome does.
+  const listeners = [];
+  f.chrome.tabs.onCreated = { addListener: (fn) => listeners.push(fn) };
+  window.demo = { open: (url) => { f.addTab(f.windows[0], url); listeners.forEach((fn) => fn()); } };
+  window.chrome = { ...f.chrome, runtime: { sendMessage: (m) => app.handle(m) }, permissions: { request: async () => true } };
+
+  const page = new DOMParser().parseFromString(await (await fetch("../panel/panel.html")).text(), "text/html");
+  page.querySelector("script").remove();
+  document.head.append(Object.assign(document.createElement("link"), { rel: "stylesheet", href: "../panel/panel.css" }));
+  document.body.replaceChildren(...page.body.childNodes);
+  await import("../panel/panel.js");
+</script>
+</body>
+</html>

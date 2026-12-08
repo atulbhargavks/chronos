@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CHRONOS</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header><h1>CHRONOS</h1><span id="recording">● Recording</span></header>
+  <nav aria-label="Sections">
+    <button data-view="spaces" aria-pressed="true">Spaces</button>
+    <button data-view="time">Time</button>
+    <button data-view="points">Points</button>
+    <button data-view="search">Search</button>
+    <button data-view="settings">Settings</button>
+  </nav>
+  <p id="status" role="status"></p>
+
+  <section id="spaces">
+    <div class="timeline" id="miniTimeline"></div>
+    <form id="newSpace"><input id="spaceName" maxlength="80" placeholder="New workspace name" aria-label="New workspace name"><button>Create</button></form>
+    <details id="openBox" open><summary>Open tabs (tick to add)</summary><div id="openTabs"></div></details>
+    <div id="deleted"></div>
+    <ul id="spaceList"></ul>
+  </section>
+
+  <section id="time" hidden>
+    <div class="timeline" id="bigTimeline"></div>
+    <label>Go back to <input id="slider" type="range" step="1000"></label>
+    <p id="when"></p>
+    <button id="atRestore" class="primary">Restore this moment</button>
+    <button id="atCompare">Compare with now</button>
+    <button id="atReplay">Replay everything</button>
+    <div id="preview"></div>
+    <h2>Recent changes</h2>
+    <ul id="moments"></ul>
+  </section>
+
+  <section id="points" hidden>
+    <form id="newPoint"><input id="pointName" maxlength="80" placeholder="Checkpoint name" aria-label="Checkpoint name"><button>Save checkpoint</button></form>
+    <ul id="pointList"></ul>
+  </section>
+
+  <section id="search" hidden>
+    <form id="searchForm"><input id="q" type="search" placeholder="e.g. claude code" aria-label="Search text"><input id="day" type="date" aria-label="Day"><button>Search</button></form>
+    <ul id="results"></ul>
+  </section>
+
+  <section id="settings" hidden>
+    <label><input id="paused" type="checkbox"> Pause recording</label>
+    <h2>Sites never recorded</h2>
+    <form id="excludeForm"><input id="site" placeholder="type a site or paste a link" aria-label="Site never recorded"><button>Add</button></form>
+    <ul id="siteList"></ul>
+    <button id="scroll">Remember scroll position</button>
+    <p>Everything stays on this computer. Incognito windows are never recorded.</p>
+  </section>
+
+  <section id="player" hidden aria-label="Replay">
+    <h2>Replay</h2>
+    <button id="play">Play</button>
+    <select id="speed" aria-label="Speed"><option value="1200">1x</option><option value="600">2x</option><option value="200">6x</option></select>
+    <button id="closePlayer">Close</button>
+    <input id="frame" type="range" min="0" aria-label="Replay position">
+    <div class="timeline" id="replayTimeline"></div>
+    <p id="frameText"></p>
+    <ul id="frameTabs"></ul>
+    <button id="frameRestore">Restore from here</button>
+  </section>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>
