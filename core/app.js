@@ -1,7 +1,7 @@
 import { createRecorder } from "./recorder.js";
 import { restoreSnapshot } from "./restore.js";
-import { tabsOf, toSnapshot, compare, emptyState, visibleState } from "./state.js";
-import { recap, replay, spans, visibleEvents } from "./story.js";
+import { tabsOf, toSnapshot, compare, emptyState, visibleState, applyAll } from "./state.js";
+import { recap, replay, spans, visibleEvents, eventsFor } from "./story.js";
 import { normalizeUrl, isExcluded, siteFrom } from "./url.js";
 
 const UNDO_MS = 10 * 60_000;
@@ -39,11 +39,13 @@ export function createApp(chrome, db, options = {}) {
     const events = await db.range("events", 0);
     // Pruned history starts from the oldest snapshot rather than an empty browser.
     let start = emptyState();
-    if (events.length && events[0].seq > 1) {
-      const { list } = await rec.getIndex();
+    let since;
+    const { list } = await rec.getIndex();
+    if (list.length && !(events[0]?.seq <= 1)) {
       start = (await db.get("snapshots", list[0].seq))?.state ?? start;
+      since = list[0].t;
     }
-    return { events, start };
+    return { events, start, since };
   }
 
   async function openTabs(keys) {
@@ -82,17 +84,13 @@ export function createApp(chrome, db, options = {}) {
     }
   }
 
-  async function checkpoint(label, auto = false) {
+  async function checkpoint(label) {
     await rec.sync();
+    // Recorded data only: while paused, nothing browsed since may be stored.
     const { state, t, branch } = await rec.getHead();
-    if (!tabsOf((await view()).state(state)).length) {
-      if (auto) return null;
-      throw new Error("There are no web tabs to save.");
-    }
-    const cp = { id: makeKey(), t: Math.max(now(), t), name: label, auto, state, branch };
+    if (!tabsOf((await view()).state(state)).length) throw new Error("There are no web tabs to save.");
+    const cp = { id: makeKey(), t: Math.max(now(), t), name: label, state, branch };
     await put("checkpoints", cp);
-    const autos = (await db.getAll("checkpoints")).filter((c) => c.auto).sort((a, b) => b.t - a.t);
-    await rec.locked(() => db.commit(autos.slice(50).map((c) => ({ store: "checkpoints", del: c.id }))));
     return cp.id;
   }
 
@@ -102,13 +100,18 @@ export function createApp(chrome, db, options = {}) {
     busy.add(id);
     try {
       if (!tabsOf(state).length) throw new Error("There was nothing open to restore.");
-      await checkpoint("Before a restore", true);
+      await rec.sync(); // record what happened before any new branch starts
       const report = await rec.locked(async () => {
         const head = await rec.getHead();
-        const open = new Set(tabsOf(head.state).map((t) => t.key));
+        const open = new Set(tabsOf(await rec.current()).map((t) => t.key));
+        const wanted = new Map(tabsOf(state).map((t) => [t.key, t.url]));
         const result = await restoreSnapshot(chrome, toSnapshot(state));
         // Reopened tabs keep their identity, so their history carries on.
-        for (const [tabId, key] of Object.entries(result.keys)) if (!open.has(key)) head.ids.tab[tabId] = key;
+        for (const [tabId, key] of Object.entries(result.keys)) {
+          if (open.has(key)) continue;
+          head.ids.tab[tabId] = key;
+          head.guards = { ...head.guards, [key]: { url: wanted.get(key), t: now() } };
+        }
         const ops = [];
         if (branchFrom !== undefined) {
           const branch = { id: makeKey(), parent: head.branch, fromT: branchFrom, startSeq: head.seq + 1, t: now() };
@@ -159,31 +162,24 @@ export function createApp(chrome, db, options = {}) {
       await rec.sync();
       const head = await rec.getHead();
       const v = await view();
-      const { events, start } = await history();
-      const shown = visibleEvents(events, v.hidden, start);
+      const { events, start, since } = await history();
       const all = await db.getAll("workspaces");
       const workspaces = all
         .filter((w) => !w.deletedAt)
         .sort((a, b) => b.lastUsedAt - a.lastUsedAt)
         .map((w) => ({ id: w.id, name: w.name, lastUsedAt: w.lastUsedAt, tabs: v.tabs(w.tabs) }));
       const member = new Set(workspaces.flatMap((w) => w.tabs.map((t) => t.key)));
-      const moments = [];
-      for (const e of shown) {
-        if (e.type !== "tab.open" && e.type !== "tab.close") continue;
-        if (moments.at(-1)?.t !== e.t) moments.push({ t: e.t, opened: 0, closed: 0, branched: e.branch !== "main" });
-        moments.at(-1)[e.type === "tab.open" ? "opened" : "closed"]++;
-      }
       const { list } = await rec.getIndex();
       return {
         workspaces,
         open: (await openTabs()).map((t) => ({ key: t.key, title: t.title || t.url, sorted: member.has(t.key) })),
         deleted: all.filter((w) => w.deletedAt && now() - w.deletedAt < UNDO_MS).map((w) => ({ id: w.id, name: w.name })),
         checkpoints: (await db.getAll("checkpoints"))
+          .filter((c) => !c.auto) // automatic ones saved by earlier versions stay stored, unlisted
           .sort((a, b) => b.t - a.t)
-          .map((c) => ({ id: c.id, name: c.name, t: c.t, auto: c.auto, branch: c.branch, count: tabsOf(v.state(c.state)).length })),
+          .map((c) => ({ id: c.id, name: c.name, t: c.t, branch: c.branch, count: tabsOf(v.state(c.state)).length })),
         range: { from: list[0]?.t ?? head.t, to: head.t },
-        moments: moments.slice(-60).reverse(),
-        spans: spans(events, Math.max(now(), head.t), undefined, v.hidden),
+        spans: spans(events, Math.max(now(), head.t), v.hidden, start, since),
         until: Math.max(now(), head.t),
         branches: await db.getAll("branches"),
         settings: await rec.getSettings(),
@@ -236,8 +232,34 @@ export function createApp(chrome, db, options = {}) {
     },
     async replay(m) {
       const keys = m.id ? keysOf(await workspace(m.id)) : null;
+      const { events, start, since } = await history();
+      const { hidden } = await view();
+      const frames = replay(start, events, keys, hidden);
+      if (!frames.length) return { frames, spans: [] };
+      // The chart covers the same tabs and the same stretch of time as the steps.
+      const mine = { ...start, windows: start.windows.map((w) => ({ ...w, tabs: w.tabs.filter((t) => !keys || keys.has(t.key)) })) };
+      const bars = spans(eventsFor(events, keys), frames.at(-1).t, hidden, mine, since);
+      return { frames, spans: bars.filter((s) => s.to >= frames[0].t) };
+    },
+
+    /** Reopen what one replay step shows. Found by event number, as steps can share a time. */
+    async restoreFrame(m) {
+      const keys = m.id ? keysOf(await workspace(m.id)) : null;
       const { events, start } = await history();
-      return replay(start, events, keys, (await view()).hidden);
+      const step = events.findIndex((e) => e.seq === m.seq);
+      if (step < 0) throw new Error("That step is no longer in history.");
+      const then = (await view()).state(applyAll(start, events.slice(0, step + 1)));
+      const state = {
+        // A group's name can be recorded just after the step, at the same time.
+        groups: { ...applyAll(start, events.filter((e) => e.t <= events[step].t)).groups, ...then.groups },
+        windows: then.windows
+          .map((w) => ({ ...w, tabs: w.tabs.filter((t) => !keys || keys.has(t.key)) }))
+          .filter((w) => w.tabs.length),
+      };
+      if (!state.windows.length) throw new Error("No tabs were open at this step, so nothing was opened.");
+      const result = await restore(`step:${m.seq}`, state, { branchFrom: events[step].t });
+      if (m.id) await put("workspaces", { ...(await workspace(m.id)), lastUsedAt: now() });
+      return result;
     },
 
     async preview(m) {
@@ -251,7 +273,7 @@ export function createApp(chrome, db, options = {}) {
     async compare(m) {
       await rec.sync();
       const then = (await pick(m)).state;
-      const d = compare(then, (await view()).state((await rec.getHead()).state));
+      const d = compare(then, (await view()).state(await rec.current()));
       const titles = (list) => list.map((t) => t.title || t.url);
       return { added: titles(d.added), removed: titles(d.removed), moved: titles(d.moved) };
     },
@@ -259,7 +281,7 @@ export function createApp(chrome, db, options = {}) {
     async rollback(m) {
       await rec.sync();
       const { state, t } = await pick(m);
-      const gone = new Set(compare(state, (await view()).state((await rec.getHead()).state)).removed.map((x) => x.key));
+      const gone = new Set(compare(state, (await view()).state(await rec.current())).removed.map((x) => x.key));
       const missing = {
         groups: state.groups,
         windows: state.windows.map((w) => ({ ...w, tabs: w.tabs.filter((x) => gone.has(x.key)) })).filter((w) => w.tabs.length),

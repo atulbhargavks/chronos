@@ -39,10 +39,16 @@ label.tab { display: block; overflow: hidden; white-space: nowrap; text-overflow
 .detail { overflow-wrap: anywhere; color: var(--muted); }
 .detail:not(:empty) { margin-top: 6px; background: var(--bg); border-radius: 8px; padding: 8px; }
 
-.timeline { background: var(--card); border-radius: 12px; padding: 12px 10px 8px; margin: 8px 0; }
+.timeline { background: var(--card); border-radius: 12px; padding: 6px 10px 8px; margin: 8px 0; }
+.scroll { max-height: 340px; overflow-y: auto; overflow-x: hidden; padding-top: 22px; }
+.bar.tiny { min-width: 4px; background: var(--c); }
+.barname { position: absolute; top: 2px; max-width: 45%; font-size: 11px; line-height: 19px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ranges button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.axis { display: flex; justify-content: space-between; margin-top: 4px; font-size: 10px; color: var(--muted); }
+.playlabel { position: absolute; bottom: 100%; margin-bottom: 8px; left: 0; white-space: nowrap; font-size: 10px; line-height: 1; color: var(--blue); }
 .lanes { position: relative; min-height: 40px; cursor: pointer; }
 .lane { position: relative; height: 23px; }
-.bar { position: absolute; top: 2px; height: 19px; border-radius: 5px; padding: 0 6px; font-size: 11px; line-height: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border: 1px solid var(--c); background: color-mix(in srgb, var(--c) 40%, var(--bg)); }
+.bar { position: absolute; top: 2px; height: 19px; border-radius: 5px; padding: 0; text-indent: 6px; min-width: 2px; font-size: 11px; line-height: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border: 1px solid var(--c); background: color-mix(in srgb, var(--c) 40%, var(--bg)); }
 .playhead { position: absolute; top: -6px; bottom: 0; width: 2px; background: #378add; pointer-events: none; }
 .playhead::before { content: ""; position: absolute; top: -4px; left: -5px; width: 12px; height: 12px; border-radius: 50%; background: var(--blue); }
 .empty { color: var(--muted); font-size: 12px; }

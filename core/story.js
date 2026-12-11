@@ -72,21 +72,25 @@ export function replay(start, events, keys, hidden = () => false) {
   for (const e of events) {
     state = apply(state, e);
     if (!describe[e.type] || (keys && !keys.has(e.tab)) || hidden(e.url)) continue;
-    frames.push({ t: e.t, text: describe[e.type](e), state });
+    frames.push({ seq: e.seq, t: e.t, text: describe[e.type](e), state });
   }
   // Only the frames that will be shown are expanded.
-  return frames.slice(-500).map(({ t, text, state }) => {
+  return frames.slice(-500).map(({ seq, t, text, state }) => {
     const active = new Set(state.windows.map((w) => w.active));
     const tabs = tabsOf(state)
       .filter((x) => (!keys || keys.has(x.key)) && !hidden(x.url))
       .map((x) => ({ title: x.title || x.url, active: active.has(x.key) }));
-    return { t, text, tabs };
+    return { seq, t, text, tabs };
   });
 }
 
-/** How long each tab was open, newest last, for drawing the timeline. */
-export function spans(events, until, limit = 8, hidden = () => false) {
+/** How long each tab was open, for drawing the timeline. `start` is the state before the first event. */
+export function spans(events, until, hidden = () => false, start, since = events[0]?.t ?? until) {
   const open = new Map();
+  // Tabs already open when the kept history begins.
+  for (const t of start ? tabsOf(start) : []) {
+    if (!hidden(t.url)) open.set(t.key, { url: t.url, title: t.title || domainOf(t.url), site: domainOf(t.url), from: since, to: until });
+  }
   const done = [];
   for (const e of events) {
     if ((e.type === "tab.open" || e.type === "tab.navigate") && hidden(e.url)) {
@@ -94,13 +98,14 @@ export function spans(events, until, limit = 8, hidden = () => false) {
       open.delete(e.tab);
     } else if (e.type === "tab.open" || e.type === "tab.navigate") {
       const old = open.get(e.tab);
-      open.set(e.tab, { title: label(e), site: domainOf(e.url), from: old?.from ?? e.t, to: until });
-    } else if (e.type === "tab.update" && e.patch?.title && open.has(e.tab)) {
-      open.get(e.tab).title = e.patch.title;
+      open.set(e.tab, { url: e.url, title: label(e), site: domainOf(e.url), from: old?.from ?? e.t, to: until });
     } else if (e.type === "tab.close" && open.has(e.tab)) {
       done.push({ ...open.get(e.tab), to: e.t });
       open.delete(e.tab);
     }
   }
-  return [...done, ...open.values()].sort((a, b) => a.to - b.to || a.from - b.from).slice(-limit).sort((a, b) => a.from - b.from);
+  const titles = latestTitles(events);
+  return [...done, ...open.values()]
+    .sort((a, b) => a.from - b.from)
+    .map(({ url, ...s }) => ({ ...s, title: titles.get(url) ?? s.title }));
 }

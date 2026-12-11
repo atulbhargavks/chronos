@@ -1,13 +1,22 @@
 import { observe, diff, apply, emptyState, isValidState, tabsOf } from "./state.js";
-import { isExcluded } from "./url.js";
+import { isExcluded, normalizeUrl, parseUrl, domainOf } from "./url.js";
 
 const SNAPSHOT_EVERY_EVENTS = 100;
 const SNAPSHOT_EVERY_MS = 5 * 60_000;
-const MASS_CLOSE = 5;
+// How long after a restart tabs are still matched by address: at least this, longer while loading.
+const RESTART_MS = 30_000;
+const RESTART_MAX_MS = 5 * 60_000;
+const CLOSED_MS = 60_000; // a reopen is only trusted soon after the close
+const CLOSED_MAX = 100;
+const LOGIN = /(^|[/._-])(log-?in|sign-?in|sso|saml|oauth2?|auth|authorize|accounts|two-?factor|2fa|mfa|otp|verify|verification|challenge|consent|password|callback)([/._-]|$)/i;
+const looksLikeLogin = (url) => {
+  const u = parseUrl(url);
+  return !!u && LOGIN.test(u.hostname + u.pathname);
+};
 export const RETENTION_MS = 30 * 24 * 3600_000;
 
 export const newHead = () => ({
-  id: "head", seq: 0, t: 0, branch: "main", run: null, snapSeq: null, snapT: 0, burst: null,
+  id: "head", seq: 0, t: 0, branch: "main", run: null, snapSeq: null, snapT: 0,
   state: emptyState(), ids: { tab: {}, win: {}, group: {} },
 });
 
@@ -47,21 +56,103 @@ export function createRecorder(chrome, db, { now = Date.now, makeKey = () => cry
     return scrolls;
   }
 
+  /** Look at the browser. Nothing is written. */
+  async function look(settings, head) {
+    const run = await runId();
+    const sameRun = head.run === run;
+    // Incognito (and popup) windows are dropped here, so nothing about them is ever kept.
+    const windows = (await chrome.windows.getAll({ populate: true })).filter((w) => !w.incognito && (!w.type || w.type === "normal"));
+    const groups = await chrome.tabGroups.query({});
+    const time = now();
+    const previous = head.state.windows.flatMap((w) => w.tabs.map((tab) => ({ tab, win: w.key })));
+    let restoring = sameRun ? head.restoring : previous.length ? { since: time, tabs: previous } : null;
+    if (restoring) {
+      const age = time - restoring.since;
+      if (age >= (restoring.loading ? RESTART_MAX_MS : RESTART_MS)) restoring = null;
+    }
+    const closed = (head.closed ?? []).filter((c) => time - c.t < CLOSED_MS);
+    const { state, ids } = observe(
+      { windows, groups, scrolls: await readScrolls(windows) },
+      head, sameRun, settings.excluded, makeKey, { restoring: restoring?.tabs, closed }
+    );
+    return { run, sameRun, windows, previous, restoring, closed, state, ids, time };
+  }
+
+  /** What is open now, even while paused. */
+  async function current() {
+    const settings = await getSettings();
+    const head = await getHead();
+    return settings.paused ? (await look(settings, head)).state : head.state;
+  }
+
+  /**
+   * A restored page that redirects (usually to sign in) must not replace what a space saved.
+   * Returns the keys to leave alone, and which guards to keep.
+   */
+  function redirects(guards, state, ids, windows, time) {
+    const status = new Map(windows.flatMap((w) => (w.tabs ?? []).map((t) => [ids.tab[t.id], t.status])));
+    const live = new Map(tabsOf(state).map((t) => [t.key, t]));
+    const held = new Set();
+    const keep = {};
+    for (const [key, guard] of Object.entries(guards ?? {})) {
+      const tab = live.get(key);
+      if (!tab) {
+        // Still open but passing through an excluded site: keep guarding, record nothing.
+        if (status.has(key)) {
+          held.add(key);
+          keep[key] = { ...guard, signin: true };
+        }
+        continue;
+      }
+      const url = normalizeUrl(tab.url);
+      if (url === normalizeUrl(guard.url)) {
+        if (status.get(key) !== "complete" || time - guard.t < RESTART_MS) keep[key] = guard;
+        continue;
+      }
+      const landed = guard.landed ?? (status.get(key) === "complete" ? url : null);
+      const away = domainOf(tab.url) !== domainOf(guard.url);
+      const step = looksLikeLogin(tab.url);
+      const signin = guard.signin || step || away;
+      // Moved on from where the redirect ended, and not another sign-in step: follow again.
+      // During a sign-in, only once back on the site that was asked for.
+      if (guard.landed && url !== guard.landed && !step && !(signin && away)) continue;
+      held.add(key);
+      keep[key] = { ...guard, landed, signin };
+    }
+    return { held, keep };
+  }
+
   async function syncNow() {
     const settings = await getSettings();
     if (settings.paused) return [];
     const head = await getHead();
-    const run = await runId();
-    const windows = await chrome.windows.getAll({ populate: true });
-    const groups = await chrome.tabGroups.query({});
-    const { state, ids } = observe(
-      { windows, groups, scrolls: await readScrolls(windows) },
-      head, head.run === run, settings.excluded, makeKey
-    );
+    const { run, sameRun, windows, previous, restoring, closed, state, ids, time } = await look(settings, head);
     const changes = diff(head.state, state);
-    const t = Math.max(now(), head.t); // order survives the clock being changed
+    const t = Math.max(time, head.t); // order survives the clock being changed
     const events = changes.map((e, i) => ({ ...e, seq: head.seq + i + 1, t, branch: head.branch }));
-    const next = { ...head, run, ids, state, seq: head.seq + events.length, t: events.length ? t : head.t };
+    const open = windows.flatMap((w) => w.tabs ?? []);
+    ids.seen = open.map((x) => x.id);
+    ids.at = Object.fromEntries(open.map((x) => [x.id, x.index]));
+    const used = new Set(Object.values(ids.tab));
+    // Tabs that have really gone, so they can be recognised if reopened.
+    const stillThere = new Set(open.map((x) => String(x.id)));
+    const moved = new Set(sameRun ? Object.entries(head.ids.tab).filter(([id]) => stillThere.has(id)).map(([, key]) => key) : []);
+    const wasAt = new Map(sameRun ? Object.entries(head.ids.tab).map(([id, key]) => [key, head.ids.at?.[id]]) : []);
+    const gone = previous
+      .filter((p) => !used.has(p.tab.key) && !moved.has(p.tab.key))
+      .map((p) => ({ ...p, t: time, index: wasAt.get(p.tab.key) }));
+    const goneKeys = new Set(gone.map((g) => g.tab.key));
+    const { held, keep } = redirects(head.guards, state, ids, windows, time);
+    const next = {
+      ...head, run, ids, state, seq: head.seq + events.length, t: events.length ? t : head.t,
+      guards: keep,
+      closed: [...gone, ...closed.filter((c) => !used.has(c.tab.key) && !goneKeys.has(c.tab.key))].slice(0, CLOSED_MAX),
+      restoring: restoring && {
+        since: restoring.since,
+        loading: open.some((x) => x.status === "loading"),
+        tabs: restoring.tabs.filter((m) => !used.has(m.tab.key)),
+      },
+    };
     const ops = events.map((e) => ({ store: "events", put: e }));
 
     if (events.length) {
@@ -73,27 +164,14 @@ export function createRecorder(chrome, db, { now = Date.now, makeKey = () => cry
         next.snapSeq = next.seq;
         next.snapT = t;
       }
-      // Several tabs closed within a minute: keep the state from before the first.
-      // A tab that only became excluded is still open, so it was not closed.
-      const present = new Set(Object.values(ids.tab));
-      const closed = events.filter((e) => e.type === "tab.close" && !present.has(e.tab) && !isExcluded(e.url, settings.excluded)).length;
-      if (closed) {
-        const burst = head.burst && t - head.burst.t < 60_000 ? { ...head.burst } : { t, n: 0, state: head.state, saved: false };
-        burst.n += closed;
-        if (burst.n >= MASS_CLOSE && !burst.saved) {
-          ops.push({ store: "checkpoints", put: { id: makeKey(), t: burst.t, name: "Before closing several tabs", auto: true, state: burst.state, branch: head.branch } });
-          burst.saved = true;
-        }
-        next.burst = burst;
-      }
-      ops.push(...(await workspaceUpdates(events, state, t, settings.excluded)));
+      ops.push(...(await workspaceUpdates(events, state, t, settings.excluded, held)));
     }
     ops.push({ store: "meta", put: next });
     await commitWithRoom(ops, t);
     return events;
   }
 
-  async function workspaceUpdates(events, state, t, excluded) {
+  async function workspaceUpdates(events, state, t, excluded, held) {
     const kinds = ["tab.navigate", "tab.update", "tab.activate", "tab.open"];
     const touched = new Set(events.filter((e) => kinds.includes(e.type)).map((e) => e.tab));
     const live = new Map(tabsOf(state).map((x) => [x.key, x]));
@@ -102,7 +180,7 @@ export function createRecorder(chrome, db, { now = Date.now, makeKey = () => cry
       let used = false;
       const tabs = ws.tabs.map((tab) => {
         // A hidden entry is left as saved, so it comes back unchanged.
-        if (!touched.has(tab.key) || !live.has(tab.key) || isExcluded(tab.url, excluded)) return tab;
+        if (!touched.has(tab.key) || !live.has(tab.key) || held.has(tab.key) || isExcluded(tab.url, excluded)) return tab;
         used = true;
         const { url, title, pinned, scrollY, group } = live.get(tab.key);
         return { key: tab.key, url, title, pinned, scrollY, group: group ? state.groups[group] ?? null : null };
@@ -166,7 +244,7 @@ export function createRecorder(chrome, db, { now = Date.now, makeKey = () => cry
   }
 
   return {
-    locked, getHead, getSettings, getIndex, stateAt,
+    locked, getHead, getSettings, getIndex, stateAt, current,
     sync: () => locked(syncNow),
     prune: () => locked(() => pruneBefore(now() - RETENTION_MS)),
   };

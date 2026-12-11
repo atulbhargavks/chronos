@@ -11,7 +11,7 @@ Everything stays on your computer. Requirements: [docs/REQUIREMENTS.md](docs/REQ
 ## Use it
 - **Workspaces:** tick open tabs, name them, Create. Then Restore, "What was I doing?" or Replay.
 - **Time travel:** drag the slider to a past moment, check the preview, restore it.
-- **Checkpoints:** save one, compare it with now, or reopen only the missing tabs.
+- **Checkpoints:** save one, compare it with now, or reopen only the missing tabs. Only the ones you save are listed; none are made automatically.
 - **Search:** by words and day.
 - **Settings:** pause, exclude sites, allow scroll position.
 
@@ -20,7 +20,7 @@ Everything stays on your computer. Requirements: [docs/REQUIREMENTS.md](docs/REQ
 |---|---|---|
 | 1 | Event log, snapshots, time travel, workspaces | Built |
 | 2 | Recap, replay | Built |
-| 3 | Checkpoints, branches, compare, rollback | Built (a branch shows as "after a restore") |
+| 3 | Checkpoints, branches, compare, rollback | Built (branches are kept but not drawn or labelled) |
 | 4 | Sync between laptops | Not built: needs a server and accounts |
 
 ## Tests

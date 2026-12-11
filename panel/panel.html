@@ -18,7 +18,6 @@
   <p id="status" role="status"></p>
 
   <section id="spaces">
-    <div class="timeline" id="miniTimeline"></div>
     <form id="newSpace"><input id="spaceName" maxlength="80" placeholder="New workspace name" aria-label="New workspace name"><button>Create</button></form>
     <details id="openBox" open><summary>Open tabs (tick to add)</summary><div id="openTabs"></div></details>
     <div id="deleted"></div>
@@ -26,15 +25,18 @@
   </section>
 
   <section id="time" hidden>
+    <div id="ranges" role="group" aria-label="Time range">
+      <button data-range="hour" aria-pressed="true">Last hour</button>
+      <button data-range="today" aria-pressed="false">Today</button>
+      <button data-range="all" aria-pressed="false">All</button>
+    </div>
     <div class="timeline" id="bigTimeline"></div>
-    <label>Go back to <input id="slider" type="range" step="1000"></label>
+    <label>Go back to <input id="slider" type="range" step="1"></label>
     <p id="when"></p>
     <button id="atRestore" class="primary">Restore this moment</button>
     <button id="atCompare">Compare with now</button>
     <button id="atReplay">Replay everything</button>
     <div id="preview"></div>
-    <h2>Recent changes</h2>
-    <ul id="moments"></ul>
   </section>
 
   <section id="points" hidden>

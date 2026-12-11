@@ -138,20 +138,20 @@ export function diff(prev, next) {
 /**
  * Turn live Chrome data into a state, giving each tab, window and group a stable key.
  * Same browser run: match by Chrome id. After a restart ids are meaningless, so match by URL.
+ * `restoring` lists tabs Chrome may still be bringing back; `closed` lists tabs closed moments ago.
  */
-export function observe({ windows, groups, scrolls = {} }, head, sameRun, excluded, makeKey) {
+export function observe({ windows, groups, scrolls = {} }, head, sameRun, excluded, makeKey, { restoring = null, closed = [] } = {}) {
   const ids = sameRun ? head.ids : { tab: {}, win: {}, group: {} };
   const out = { tab: {}, win: {}, group: {} };
   const prevTabs = new Map(tabsOf(head.state).map((t) => [t.key, t]));
   const used = new Set();
-  const byUrl = new Map();
-  for (const w of head.state.windows) {
-    for (const t of w.tabs) {
-      const u = normalizeUrl(t.url);
-      if (!byUrl.has(u)) byUrl.set(u, []);
-      byUrl.get(u).push({ key: t.key, win: w.key });
-    }
-  }
+  // A key that belongs to a tab which is still there is not up for grabs.
+  const live = new Set(windows.flatMap((w) => (w.tabs ?? []).map((t) => String(t.id))));
+  const reserved = new Set(Object.entries(ids.tab).filter(([id]) => live.has(id)).map(([, key]) => key));
+  const sighted = new Set((sameRun ? head.ids.seen ?? [] : []).map(String));
+  const openWindows = new Set(windows.map((w) => ids.win[w.id]).filter(Boolean));
+  const spare = (list, url, fits = () => true) =>
+    list.find((m) => !used.has(m.tab.key) && !reserved.has(m.tab.key) && normalizeUrl(m.tab.url) === normalizeUrl(url) && fits(m));
   const groupById = new Map(groups.map((g) => [g.id, g]));
   const state = emptyState();
 
@@ -169,10 +169,20 @@ export function observe({ windows, groups, scrolls = {} }, head, sameRun, exclud
       const loading = tab.status === "loading" && known;
       const url = sanitizeUrl(loading ? known.url : tab.url || tab.pendingUrl);
       if (!isRestorable(url)) continue;
-      if (!key && !sameRun) {
-        const match = byUrl.get(normalizeUrl(url))?.find((m) => !used.has(m.key));
-        key = match?.key;
-        winKey ??= match?.win;
+      let match;
+      if (!key) {
+        if (restoring) {
+          match = spare(restoring, url);
+          if (match) winKey ??= match.win;
+        }
+        // Reopened (Ctrl+Shift+T) tabs arrive with their address, back where they were. A blank
+        // tab typed into, one opened from a link, or one anywhere else is a new tab.
+        if (!match && !sighted.has(String(tab.id)) && tab.openerTabId === undefined) {
+          const sameWindow = (m) => (winKey ? m.win === winKey : !openWindows.has(m.win));
+          match = spare(closed, url, (m) => m.index === tab.index && !!tab.pinned === m.tab.pinned && sameWindow(m));
+          if (match) winKey ??= match.win;
+        }
+        key = match?.tab.key;
       }
       if (isExcluded(url, excluded)) {
         activeHidden ||= !!tab.active;
@@ -194,7 +204,7 @@ export function observe({ windows, groups, scrolls = {} }, head, sameRun, exclud
       key ??= makeKey();
       used.add(key);
       out.tab[tab.id] = key;
-      const old = prevTabs.get(key);
+      const old = prevTabs.get(key) ?? match?.tab;
 
       let group = null;
       const g = groupById.get(tab.groupId);

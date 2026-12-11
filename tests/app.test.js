@@ -75,8 +75,7 @@ test("T07 closing a window of 10 tabs is one action and recoverable", async () =
   f.closeAll();
   await tick();
   equal((await urlsAt(app, t1)).length, 10);
-  const [cp] = (await call("overview")).checkpoints;
-  equal([cp.auto, cp.count], [true, 10]);
+  equal((await call("overview")).checkpoints, []);
 });
 
 test("T09 incognito and internal pages are not recorded", async () => {
@@ -215,17 +214,29 @@ test("T21 restoring then working starts a branch; old history is unchanged", asy
 test("T22 mass close one by one, then roll back", async () => {
   const { f, tick, call } = setup();
   const tabs = f.open(...u(..."abcdefg"));
-  await tick();
+  const at = await tick();
   for (const tab of tabs.slice(1)) {
     f.close(tab.id);
     await tick(0.1);
   }
-  const cp = (await call("overview")).checkpoints.find((c) => c.name.startsWith("Before closing"));
-  equal(cp.count, 7);
-  equal((await call("compare", { checkpointId: cp.id })).removed.length, 6);
-  equal((await call("rollback", { checkpointId: cp.id })).tabs, 6);
+  equal((await call("compare", { at })).removed.length, 6);
+  equal((await call("rollback", { at })).tabs, 6);
   equal(web(f), u(..."abcdefg"));
-  await rejects(() => call("rollback", { checkpointId: cp.id }), /Nothing is missing/);
+  await rejects(() => call("rollback", { at }), /Nothing is missing/);
+});
+
+test("no checkpoint is made automatically; old automatic ones are kept but not listed", async () => {
+  const { f, tick, call, db } = setup();
+  f.open(...u(..."abcdefg"));
+  const at = await tick();
+  const mine = await call("checkpoint", { name: "Before a restore" });
+  const { state } = await db.get("checkpoints", mine);
+  await db.commit([{ store: "checkpoints", put: { id: "old", t: at, name: "Before closing several tabs", auto: true, state, branch: "main" } }]);
+  f.closeAll();
+  await tick();
+  await call("restorePoint", { at });
+  equal((await call("overview")).checkpoints.map((c) => c.id), [mine]);
+  equal((await db.getAll("checkpoints")).length, 2);
 });
 
 test("T23 full storage drops old history and keeps checkpoints", async () => {
@@ -327,7 +338,7 @@ test("search by text and day; replay one workspace", async () => {
   const r = await call("search", { q: "claude", day: "2026-12-07" });
   equal([r.workspaces.map((w) => w.id), r.pages.length], [[id], 1]);
   equal((await call("search", { q: "claude", day: "2026-12-09" })).pages, []);
-  equal((await call("replay", { id })).at(-1).tabs.length, 1);
+  equal((await call("replay", { id })).frames.at(-1).tabs.length, 1);
 });
 
 test("bad requests return errors instead of throwing", async () => {
@@ -377,7 +388,7 @@ async function bankSetup() {
 async function everything({ call, t, id, cp }) {
   const o = await call("overview");
   return JSON.stringify([
-    o.open, o.spans, o.workspaces, o.moments, o.checkpoints,
+    o.open, o.spans, o.workspaces, o.checkpoints,
     await call("preview", { at: t }), await call("preview", { checkpointId: cp }),
     await call("compare", { checkpointId: cp }), await call("replay"), await call("replay", { id }),
     await call("recap", { id }), await call("search", { q: "bank" }), await call("search", { q: "bank", day: "2026-12-07" }),
@@ -404,7 +415,7 @@ for (const paused of [false, true]) {
     equal((await db.get("workspaces", id)).tabs.slice(1), before[0].slice(1));
     f.closeAll();
     await s.tick();
-    for (const [type, args] of [["restoreWorkspace", { id }], ["restorePoint", { checkpointId: cp }], ["restorePoint", { at: s.t }], ...(paused ? [] : [["rollback", { checkpointId: cp }]])]) { // paused: nothing looks missing
+    for (const [type, args] of [["restoreWorkspace", { id }], ["restorePoint", { checkpointId: cp }], ["restorePoint", { at: s.t }], ["rollback", { checkpointId: cp }]]) {
       f.closeAll();
       await s.tick();
       equal((await call(type, args)).tabs, 1, type);
@@ -419,7 +430,7 @@ for (const paused of [false, true]) {
   });
 }
 
-test("excluding is not a mass close, and open tabs keep their identity", async () => {
+test("excluding keeps open tabs' identity and saved spaces", async () => {
   const { f, tick, call, db } = setup();
   f.open(...Array.from({ length: 6 }, (_, i) => `https://s${i}.bank.com/`), "https://ok.com/");
   await tick();
@@ -428,7 +439,6 @@ test("excluding is not a mass close, and open tabs keep their identity", async (
   const before = (await db.get("workspaces", id)).tabs;
   await call("excludeSite", { site: "bank.com" });
   await tick();
-  equal((await call("overview")).checkpoints, []);
   await call("includeSite", { site: "bank.com" });
   equal((await call("overview")).open.map((t) => t.key), keys);
   equal((await db.get("workspaces", id)).tabs, before);
@@ -454,7 +464,7 @@ test("adding then removing a site leaves history unchanged", async () => {
   await tick();
   const seen = async () => {
     const o = await call("overview");
-    return [o.moments, o.spans.map((x) => [x.title, x.from]), await call("recap", { id }), await call("search", { q: "bank" }), await db.range("events", 0)];
+    return [o.spans.map((x) => [x.title, x.from]), await call("recap", { id }), await call("search", { q: "bank" }), await db.range("events", 0)];
   };
   const before = await seen();
   await call("excludeSite", { site: "bank.com" });
@@ -477,9 +487,231 @@ test("closing or leaving a listed page while excluded does not leave it shown as
   f.close(shut.id);
   f.navigate(moved.id, "https://next.com/");
   const t = await tick();
-  ok(!JSON.stringify((await call("overview")).moments).includes("bank"));
+  ok(!JSON.stringify((await call("overview")).spans).includes("bank"));
   await call("includeSite", { site: "bank.com" });
   equal((await call("preview", { at: t })).flat(), u("ok", "next"));
   equal((await call("overview")).open.length, 2);
   ok(!JSON.stringify(await db.range("events", 0)).includes("private"));
+});
+
+test("bars use the latest title and survive a restore", async () => {
+  const { f, tick, call } = setup();
+  const [a] = f.open(...u("a"));
+  const t = await tick();
+  a.title = "Real title";
+  await tick();
+  equal((await call("overview")).spans[0].title, "Real title");
+  await call("restorePoint", { at: t });
+  await tick();
+  f.open(...u("b"));
+  await tick();
+  equal((await call("overview")).spans.length, 3);
+});
+
+async function spaceOf(s, ...urls) {
+  const tabs = s.f.open(...urls);
+  await s.tick();
+  const keys = (await s.call("overview")).open.map((t) => t.key);
+  const id = await s.call("createWorkspace", { name: "W", keys });
+  const saved = async () => (await s.db.get("workspaces", id)).tabs;
+  return { tabs, keys, id, saved };
+}
+const headKeys = async (s) => tabsOf((await s.app.recorder.getHead()).state).map((t) => t.key);
+
+test("a partial first sync after a restart does not detach saved spaces", async () => {
+  const s = setup();
+  const { keys, saved } = await spaceOf(s, ...u("a", "b", "c"));
+  s.f.restart();
+  const [w] = s.f.windows;
+  const late = w.tabs.splice(1);
+  w.tabs[0].status = "loading";
+  await s.tick(0.1);
+  w.tabs.push(late[0]);
+  await s.tick(1); // slower than the minimum wait, but something was still loading
+  w.tabs[0].status = "complete";
+  w.tabs.push(late[1]);
+  await s.tick(0.1);
+  equal(await headKeys(s), keys);
+  s.f.navigate(late[1].id, "https://d.com/");
+  await s.tick();
+  equal((await saved())[2].url, "https://d.com/");
+});
+
+test("a reopened closed tab keeps its identity; unrelated new tabs do not", async () => {
+  const s = setup();
+  const { tabs, keys, saved } = await spaceOf(s, ...u("a", "b"));
+  const w = s.f.windows[0];
+  s.f.close(tabs[1].id);
+  await s.tick(0.1);
+  const typed = s.f.addTab(w, "chrome://newtab/");
+  const linked = s.f.addTab(w, "https://b.com/", { openerTabId: tabs[0].id });
+  await s.tick(0.1);
+  s.f.navigate(typed.id, "https://b.com/");
+  await s.tick(0.1);
+  ok(!(await headKeys(s)).includes(keys[1]));
+  const back = s.f.addTab(w, "https://b.com/", {}, 1); // where it was
+  await s.tick(0.1);
+  ok((await headKeys(s)).includes(keys[1]));
+  s.f.navigate(back.id, "https://c.com/");
+  await s.tick();
+  equal((await saved())[1].url, "https://c.com/");
+});
+
+test("a sign-in redirect after restore does not overwrite the saved address", async () => {
+  const s = setup();
+  const { id, saved } = await spaceOf(s, "https://app.com/report");
+  s.f.closeAll();
+  await s.tick();
+  await s.call("restoreWorkspace", { id });
+  const tab = s.f.windows[0].tabs[0];
+  for (const url of ["https://id.com/start?next=report", "https://id.com/login/password"]) {
+    s.f.navigate(tab.id, url);
+    await s.tick(0.1);
+    equal((await saved())[0].url, "https://app.com/report", url);
+  }
+  s.f.navigate(tab.id, "https://app.com/report");
+  await s.tick();
+  s.f.navigate(tab.id, "https://app.com/next");
+  await s.tick();
+  equal((await saved())[0].url, "https://app.com/next");
+});
+
+test("while paused, compare and reopen missing use what is open now", async () => {
+  const s = setup();
+  const { tabs } = await spaceOf(s, ...u("a", "b"));
+  const cp = await s.call("checkpoint", { name: "C" });
+  await s.call("settings", { paused: true });
+  s.f.close(tabs[1].id);
+  s.f.addTab(s.f.windows[0], "https://new.com/");
+  const events = s.db.data.events.size;
+  const d = await s.call("compare", { checkpointId: cp });
+  equal([d.added, d.removed], [u("new"), u("b")]);
+  equal((await s.call("rollback", { checkpointId: cp })).tabs, 1);
+  equal((await s.db.getAll("checkpoints")).length, 1);
+  equal(s.db.data.events.size, events);
+});
+
+test("nothing browsed while paused is stored, even by a restore", async () => {
+  const s = setup();
+  const { tabs, id } = await spaceOf(s, ...u("a", "b"));
+  const t = await s.tick();
+  await s.call("settings", { paused: true });
+  s.f.navigate(tabs[1].id, "https://secret.com/");
+  s.f.addTab(s.f.windows[0], "https://secret.com/two");
+  await s.call("restorePoint", { at: t });
+  await s.call("restoreWorkspace", { id });
+  const stores = Object.values(s.db.data).map((m) => [...m.values()]);
+  ok(!JSON.stringify(stores).includes("secret"));
+});
+
+test("the same address opened elsewhere or later is not taken for a reopened tab", async () => {
+  for (const [wait, at] of [[0.1, 2], [5, 1]]) {
+    const s = setup();
+    const { tabs, keys, saved } = await spaceOf(s, ...u("a", "b", "c"));
+    s.f.close(tabs[1].id);
+    await s.tick(0.1);
+    const other = s.f.addTab(s.f.windows[0], "https://b.com/", {}, at);
+    await s.tick(wait);
+    ok(!(await headKeys(s)).includes(keys[1]), `${wait} ${at}`);
+    s.f.navigate(other.id, "https://z.com/");
+    await s.tick();
+    equal((await saved())[1].url, "https://b.com/");
+  }
+});
+
+test("multi-step sign-in, also through an excluded site, keeps the saved address", async () => {
+  const s = setup();
+  const { id, saved } = await spaceOf(s, "https://app.com/report");
+  await s.call("excludeSite", { site: "idp.com" });
+  s.f.closeAll();
+  await s.tick();
+  await s.call("restoreWorkspace", { id });
+  const tab = s.f.windows[0].tabs[0];
+  for (const url of ["https://app.com/login", "https://app.com/two-factor", "https://idp.com/x", "https://sso.net/step2", "https://sso.net/next"]) {
+    s.f.navigate(tab.id, url);
+    await s.tick(0.1);
+    equal((await saved())[0].url, "https://app.com/report", url);
+  }
+  s.f.navigate(tab.id, "https://app.com/report");
+  await s.tick();
+  s.f.navigate(tab.id, "https://app.com/after");
+  await s.tick();
+  equal((await saved())[0].url, "https://app.com/after");
+});
+
+test("incognito tab ids are not kept and do not prolong restart matching", async () => {
+  const s = setup();
+  s.f.open(...u("a"));
+  const secret = s.f.addTab(s.f.addWindow({ incognito: true }), "https://secret.com/", { status: "loading" });
+  await s.tick();
+  s.f.restart();
+  await s.tick();
+  const head = await s.app.recorder.getHead();
+  ok(!head.ids.seen.includes(secret.id) && !(secret.id in head.ids.at));
+  ok(!head.restoring?.loading);
+});
+
+test("timeline bars cover every tab, including long-open ones and after pruning", async () => {
+  const { f, tick, call, app } = setup();
+  const tabs = f.open(...u(..."abcdefghij"));
+  await tick();
+  f.close(tabs[1].id);
+  const closedAt = await tick();
+  f.navigate(tabs[2].id, "https://z.com/");
+  await tick(40 * 24 * 60);
+  const before = (await call("overview")).spans;
+  equal([before.length, before.filter((x) => x.to === closedAt).length], [10, 1]);
+  await tick(10);
+  f.navigate(tabs[3].id, "https://y.com/");
+  await tick(35 * 24 * 60);
+  await app.prune();
+  const o = await call("overview");
+  equal(o.spans.filter((x) => x.to === o.until).length, 9);
+});
+
+test("the replay chart shows only the replayed tabs, over the replayed time", async () => {
+  const { f, tick, call } = setup();
+  const [, mine] = f.open(...u(..."abcdefghijk"));
+  const first = await tick();
+  const key = (await call("overview")).open[1].key;
+  const id = await call("createWorkspace", { name: "W", keys: [key] });
+  await tick();
+  f.close(mine.id);
+  const last = await tick();
+  f.open(...u("later"));
+  await tick();
+  const one = await call("replay", { id });
+  equal(one.spans.map((x) => [x.title, x.from, x.to]), [["https://b.com/", first, last]]);
+  equal([one.frames[0].t, one.frames.at(-1).t], [first, last]);
+  equal((await call("replay")).spans.length, 12);
+  await call("excludeSite", { site: "b.com" });
+  equal(await call("replay", { id }), { frames: [], spans: [] });
+  ok(!JSON.stringify(await call("replay")).includes("b.com/"));
+});
+
+test("restore from a replay step opens only what that step shows", async () => {
+  const { f, tick, call, db } = setup();
+  const [a, b] = f.open(...u("a", "b", "other"));
+  await tick();
+  const keys = (await call("overview")).open.slice(0, 2).map((t) => t.key);
+  const id = await call("createWorkspace", { name: "W", keys });
+  f.close(a.id);
+  f.close(b.id);
+  await tick(); // two steps sharing one time
+  const { frames } = await call("replay", { id });
+  const [afterOne, afterBoth] = frames.slice(-2);
+  equal([afterOne.t === afterBoth.t, afterOne.tabs.length, afterBoth.tabs.length], [true, 1, 0]);
+  const windows = f.windows.length;
+  await rejects(() => call("restoreFrame", { id, seq: afterBoth.seq }), /No tabs were open/);
+  equal(f.windows.length, windows);
+  equal((await call("restoreFrame", { id, seq: afterOne.seq })).tabs, 1);
+  equal(web(f), u("b", "other"));
+  await tick(); // the restored page has settled
+  const live = f.windows.at(-1).tabs.at(-1);
+  f.navigate(live.id, "https://next.com/");
+  await tick();
+  equal((await db.get("workspaces", id)).tabs.map((t) => t.url), u("a", "next"));
+  const all = (await call("replay")).frames.find((x) => x.tabs.length === 3);
+  await call("excludeSite", { site: "other.com" });
+  equal((await call("restoreFrame", { seq: all.seq })).tabs, 2);
 });

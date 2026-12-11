@@ -15,9 +15,9 @@ export function fakeChrome() {
     windows.push(w);
     return w;
   }
-  function addTab(w, url, props = {}) {
+  function addTab(w, url, props = {}, at = w.tabs.length) {
     const tab = { id: nextId++, url, title: url, pinned: false, active: !w.tabs.length, groupId: -1, status: "complete", ...props };
-    w.tabs.push(tab);
+    w.tabs.splice(at, 0, tab);
     reindex(w);
     return tab;
   }
