@@ -6,10 +6,38 @@
   import { fakeChrome } from "./fake-chrome.js";
   import { createApp } from "../core/app.js";
   import { memoryDb } from "../core/db.js";
+  import { servePort } from "../core/aiport.js";
+
+  // A pretend model, so every AI control can be tried without a key or network.
+  // demoAi.mode: "good" | "bad" (invalid twice) | "slow" (so Cancel can be tried).
+  const demoAi = { mode: "good", key: null, calls: 0 };
+  window.demoAi = demoAi;
+  const ai = {
+    hasKey: async () => !!demoAi.key,
+    setKey: async (k) => { demoAi.key = k; },
+    clearKey: async () => { demoAi.key = null; },
+    async probe() {
+      await new Promise((r) => setTimeout(r, 200));
+      return { route: "interactions (no stream)", http: 200 };
+    },
+    async stream({ prompt, signal, onDelta }) {
+      demoAi.calls++;
+      const id = (prompt.match(/"id":"([pe]1)"/) ?? [])[1] ?? "p1";
+      const text = demoAi.mode === "bad" ? "not json"
+        : prompt.includes("Question:") ? JSON.stringify({ matches: [{ id, reason: "Looks related", confidence: "medium" }], note: "Demo answer" })
+        : JSON.stringify({ summary: "You were reading docs and an example guide.", observed: ["Opened the docs page"], inferred: ["Probably learning the tool"], lastPage: { id, title: "ignored" } });
+      for (let i = 0; i < text.length; i += 6) {
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        onDelta(text.slice(i, i + 6));
+        await new Promise((r) => setTimeout(r, demoAi.mode === "slow" ? 400 : 15));
+      }
+      return { text, usage: { in: 50, out: 20 } };
+    },
+  };
 
   const f = fakeChrome();
   let clock = new Date(2026, 11, 7, 9, 0).getTime();
-  const app = createApp(f.chrome, memoryDb(), { now: () => (clock += 60000) });
+  const app = createApp(f.chrome, memoryDb(), { now: () => (clock += 60000), ai, benchPauseMs: 50 });
   const [first, second] = f.open("https://docs.claude.com/code", "https://example.com/guide", "https://example.com/project");
   await app.sync();
   f.activate(second.id);
@@ -26,7 +54,28 @@
   const listeners = [];
   f.chrome.tabs.onCreated = { addListener: (fn) => listeners.push(fn) };
   window.demo = { open: (url) => { f.addTab(f.windows[0], url); listeners.forEach((fn) => fn()); } };
-  window.chrome = { ...f.chrome, runtime: { sendMessage: (m) => app.handle(m) }, permissions: { request: async () => true } };
+  window.chrome = {
+    ...f.chrome,
+    permissions: { request: async () => true, contains: async () => true },
+    runtime: {
+      sendMessage: (m) => app.handle(m),
+      // A pretend long-lived port between the panel and the service worker.
+      connect: () => {
+        const toPanel = [], toWorker = [], onClose = [];
+        servePort(app, {
+          onMessage: { addListener: (fn) => toWorker.push(fn) },
+          onDisconnect: { addListener: (fn) => onClose.push(fn) },
+          postMessage: (m) => setTimeout(() => toPanel.forEach((fn) => fn(structuredClone(m)))),
+        });
+        return {
+          onMessage: { addListener: (fn) => toPanel.push(fn) },
+          postMessage: (m) => toWorker.forEach((fn) => fn(structuredClone(m))),
+          onDisconnect: { addListener: () => {} },
+          disconnect: () => onClose.forEach((fn) => fn()),
+        };
+      },
+    },
+  };
 
   const page = new DOMParser().parseFromString(await (await fetch("../panel/panel.html")).text(), "text/html");
   page.querySelector("script").remove();

@@ -2,11 +2,12 @@
   "manifest_version": 3,
   "name": "CHRONOS",
   "version": "0.1.0",
-  "description": "Your browser has a memory. Time travel, workspaces and recovery. Data stays on your device.",
+  "description": "Your browser has a memory. Time travel, workspaces and recovery. Stays on your computer unless you turn on optional AI.",
   "minimum_chrome_version": "116",
   "action": { "default_title": "Open CHRONOS" },
   "background": { "service_worker": "background.js", "type": "module" },
   "side_panel": { "default_path": "panel/panel.html" },
   "permissions": ["storage", "alarms", "tabs", "tabGroups", "sidePanel", "scripting"],
+  "host_permissions": ["https://generativelanguage.googleapis.com/*"],
   "optional_host_permissions": ["http://*/*", "https://*/*"]
 }

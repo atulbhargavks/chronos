@@ -1,20 +1,78 @@
 import { drawTimeline, colorFor } from "./visuals.js";
+import { mask } from "../core/errors.js";
+import { AI } from "../core/aiconfig.js";
+import { TASKS } from "../core/benchmark/tasks.js";
+import { HEADERS } from "../core/benchmark/metrics.js";
 
 const $ = (s) => document.querySelector(s);
 let data = null;
 let frames = [];
 let frameSpans = [];
+let ai = { on: false, search: false, recap: false, hasKey: false, accepted: {}, models: [], log: [] };
+const SILENCE_MS = 60_000; // no message at all, not even a ping, for this long
+const aiRuns = new Map();
+/**
+ * For a space recap: "Show JSON" reveals the last reply only (pretty-printed, via textContent) and ONE line
+ * saying how validation went. A reply that failed is shown as such, never silently dropped.
+ */
+function recapJson(t, ok) {
+  const last = t?.attempts?.at(-1);
+  if (!last) return document.createDocumentFragment();
+  let body = last.raw;
+  try {
+    body = JSON.stringify(JSON.parse(last.raw), null, 2);
+  } catch {}
+  const first = t.attempts[0];
+  const line = ok
+    ? first.verdict === "valid" ? "Valid on first try" : `Invalid: ${first.verdict} → retried once with the error → valid`
+    : "Still invalid after retry → showing the normal recap";
+  const pre = el("pre", "");
+  pre.textContent = ok ? body : `Invalid reply (not used):\n${body}`;
+  pre.className = "raw";
+  pre.hidden = true;
+  const b = button("Show JSON", () => {
+    pre.hidden = !pre.hidden;
+    b.textContent = pre.hidden ? "Show JSON" : "Hide JSON";
+  });
+  const box = document.createElement("div");
+  box.append(b, " ", el("small", line), pre);
+  return box;
+}
+
+/** A hidden, plain-text box with the raw model reply per attempt and how it was judged. */
+function rawBox(t) {
+  if (!t) return document.createDocumentFragment();
+  const lines = [`schema: ${t.schema}`, `model: ${t.model}`, `result: ${t.source}`, `first token: ${t.ttftMs ?? "?"} ms, total: ${t.totalMs} ms`, `tokens: ${t.tokensIn ?? "?"} in, ${t.tokensOut ?? "?"} out`];
+  t.attempts.forEach((a, i) => lines.push("", `--- attempt ${i + 1}${a.damaged ? " (damaged on purpose by Test mode)" : ""}: ${a.verdict === "valid" ? "valid" : "rejected: " + a.verdict}`, a.raw));
+  if (!t.attempts.length) lines.push("", "(no reply was received)");
+  const pre = el("pre", "");
+  pre.textContent = lines.join("\n");
+  pre.className = "raw";
+  pre.hidden = true;
+  const b = button("Show raw JSON", () => {
+    pre.hidden = !pre.hidden;
+    b.textContent = pre.hidden ? "Show raw JSON" : "Hide raw JSON";
+  });
+  const box = document.createElement("div");
+  box.append(b, pre);
+  return box;
+} // what is running: "search" or a space id
 let timer = null;
 const player = $("#player"); // moved to wherever Replay was clicked
+// Looked up inside the player itself: while it is moving between cards it is not in the page.
+const inPlayer = (selector) => player.querySelector(selector);
 let replayAt = null; // a workspace id, or null for "Replay everything"
 let view = "spaces";
 
 const status = (text) => ($("#status").textContent = text);
 const when = (t) => new Date(t).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 
+/** A message written for the user. Anything else that goes wrong is shown in plain words. */
+class Notice extends Error {}
+const FALLBACK = "Something went wrong. Please try again.";
 async function send(message) {
   const reply = await chrome.runtime.sendMessage(message);
-  if (!reply?.ok) throw new Error(reply?.error ?? "No response from CHRONOS.");
+  if (!reply?.ok) throw new Notice(reply?.error ?? FALLBACK);
   return reply.data;
 }
 const run = (fn) => async (event) => {
@@ -22,7 +80,8 @@ const run = (fn) => async (event) => {
   try {
     await fn(event);
   } catch (err) {
-    status(err.message);
+    if (!(err instanceof Notice)) console.error("CHRONOS:", mask(err?.stack ?? err));
+    status(err instanceof Notice ? err.message : FALLBACK);
   }
 };
 
@@ -57,6 +116,113 @@ function showRange(name) {
   range = name;
   for (const b of document.querySelectorAll("#ranges button")) b.setAttribute("aria-pressed", String(b.dataset.range === range));
 }
+const aiReady = (feature) => ai.on && ai[feature] && ai.hasKey;
+const detailOf = (id) => document.querySelector(`#spaceList li[data-id="${CSS.escape(id)}"] .detail`);
+
+/** Talk to the service worker over a port, so an answer can arrive piece by piece. */
+function openPort(request, on) {
+  const port = chrome.runtime.connect({ name: "chronos-ai" });
+  let open = true;
+  let watchdog = null;
+  const close = () => {
+    open = false;
+    clearTimeout(watchdog);
+    try {
+      port.disconnect();
+    } catch {}
+  };
+  // The worker pings while it waits. Silence for this long, or a dropped port, means the link broke.
+  const interrupted = () => {
+    if (!open) return;
+    close();
+    on.error?.({ type: "error", message: "The AI connection was interrupted.", retry: true });
+  };
+  const listen = () => {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(interrupted, SILENCE_MS);
+  };
+  port.onMessage.addListener((m) => {
+    listen();
+    on[m.type]?.(m);
+    if (m.type === "done" || m.type === "error" || m.type === "cancelled" || m.type === "paused") close();
+  });
+  port.onDisconnect.addListener(interrupted);
+  listen();
+  port.postMessage(request);
+  return { cancel: () => open && port.postMessage({ type: "abort" }) };
+}
+
+/** The exact text that would be sent, with a way to accept it. */
+async function previewBlock(request, proceed, skip) {
+  const p = await send({ type: "aiPreview", ...request });
+  const box = el("div", undefined, { className: "ai" });
+  box.append(
+    el("b", `What will be sent (${p.count} pages)`),
+    el("pre", p.paused ? "Recording is paused, so nothing would be sent." : p.text)
+  );
+  if (!p.paused) {
+    box.append(
+      button("Accept and send", async () => {
+        await send({ type: "aiSettings", accept: request.feature });
+        ai.accepted[request.feature] = true;
+        await proceed();
+      })
+    );
+  }
+  if (skip) box.append(button("Not now", skip));
+  return box;
+}
+
+const bullets = (items) => {
+  const ul = el("ul");
+  ul.append(...items.map((t) => el("li", t)));
+  return ul;
+};
+const plainRecap = (r) => [el("b", r.lastAt ? `From ${when(r.from)} to ${when(r.lastAt)}` : ""), ...r.lines.map((l) => el("div", l))];
+const aiRecapView = (r) => [
+  el("p", r.summary),
+  el("b", "What I saw"),
+  bullets(r.observed),
+  el("b", "My guesses (not seen)"),
+  bullets(r.inferred),
+  el("small", `Last page: ${r.lastPage.title} (${r.lastPage.host})`),
+];
+
+/** Smart recap for one space. Shows the summary as it arrives; on failure, the normal recap stays. */
+async function aiRecap(id, r, resume) {
+  const put = (...nodes) => {
+    const d = detailOf(id);
+    if (d) {
+      d.parentElement.dataset.ai = "1";
+      d.replaceChildren(...nodes);
+    }
+  };
+  const plain = () => {
+    detailOf(id)?.parentElement.removeAttribute("data-ai");
+    detailOf(id)?.replaceChildren(...plainRecap(r));
+  };
+  if (!ai.accepted.recap) return put(await previewBlock({ feature: "recap", id }, () => aiRecap(id, r), plain));
+  const note = el("small", "Asking AI…");
+  const summary = el("p");
+  put(note, summary, button("Cancel", () => aiRuns.get(id)?.cancel()));
+  aiRuns.set(id, openPort({ type: "run", feature: "recap", id, ...resume }, {
+    start: (m) => {
+      ai.breakNext = false; // Test mode switches itself off once a call starts
+      $("#aiBreak").checked = false;
+      note.textContent = `Asking AI about ${m.count} visits…`;
+    },
+    delta: (m) => (summary.textContent = m.text),
+    retry: () => {
+      summary.textContent = "";
+      note.textContent = "Checking the answer again…";
+    },
+    done: (m) => put(...aiRecapView(m.result), recapJson(m.trace, true)),
+    cancelled: plain,
+    paused: (m) => put(...pausedView(m, () => aiRecap(id, r, { retryError: m.error, priorRaw: m.raw }))),
+    error: (m) => put(el("p", m.message), ...(m.detail ? [el("small", m.detail)] : []), ...(m.retry ? [button("Retry", () => aiRecap(id, r))] : []), el("small", "Showing the normal recap instead."), recapJson(m.trace, false), ...plainRecap(r)),
+  }));
+}
+
 const ticked = () => [...document.querySelectorAll("#openTabs input:checked")].map((c) => c.value);
 
 const report = (r) =>
@@ -91,11 +257,17 @@ function spaceCard(ws, old) {
   del.className = "danger";
   const restore = button("Restore", () => act({ type: "restoreWorkspace", id: ws.id }, report));
   restore.className = "primary";
+  // Showing or refreshing the normal recap never starts AI. Only a click on the button does.
+  const showPlain = async () => {
+    const r = await send({ type: "recap", id: ws.id });
+    if (li.dataset.open !== "recap" || li.dataset.ai) return;
+    detail.replaceChildren(...plainRecap(r));
+    return r;
+  };
   const recap = async () => {
     li.dataset.open = "recap";
-    const r = await send({ type: "recap", id: ws.id });
-    if (li.dataset.open !== "recap") return;
-    detail.replaceChildren(el("b", r.lastAt ? `From ${when(r.from)} to ${when(r.lastAt)}` : ""), ...r.lines.map((l) => el("div", l)));
+    const r = await showPlain();
+    if (r && aiReady("recap")) await aiRecap(ws.id, r);
   };
   const tabList = () => {
     li.dataset.open = "tabs";
@@ -109,6 +281,8 @@ function spaceCard(ws, old) {
   };
   const hide = () => {
     delete li.dataset.open;
+    delete li.dataset.ai;
+    aiRuns.get(ws.id)?.cancel();
     detail.replaceChildren();
   };
   const toggle = (name, open) => () => (li.dataset.open === name ? hide() : open());
@@ -142,8 +316,10 @@ function spaceCard(ws, old) {
     if (old.dataset.armed) arm(Number(old.dataset.armed));
     if (old.dataset.open === "tabs") tabList();
     if (old.dataset.open === "recap") {
+      li.dataset.open = "recap";
       detail.replaceChildren(...old.querySelector(".detail").childNodes);
-      run(recap)();
+      if (old.dataset.ai) li.dataset.ai = "1"; // an AI answer, or one on its way, is left alone
+      else run(showPlain)();
     }
   }
   return li;
@@ -244,8 +420,112 @@ function clearShown() {
   frames = [];
   $("#preview").replaceChildren();
   $("#results").replaceChildren();
-  for (const d of document.querySelectorAll("#spaceList .detail")) d.replaceChildren();
+  for (const d of document.querySelectorAll("#spaceList .detail")) {
+    d.parentElement.removeAttribute("data-ai");
+    d.replaceChildren();
+  }
+  for (const run of aiRuns.values()) run.cancel();
+  $("#aiBox").replaceChildren();
 }
+
+function renderAi() {
+  $("#aiOn").checked = ai.on;
+  $("#aiOptions").hidden = !ai.on;
+  $("#aiSearch").checked = ai.search;
+  $("#aiRecap").checked = ai.recap;
+  $("#aiBreak").checked = ai.breakNext;
+  $("#aiKeyState").textContent = ai.hasKey ? "A key is saved. It is never shown again." : "No key saved yet.";
+  $("#aiModel").replaceChildren(...ai.models.map((m) => el("option", m.label, { value: m.id, selected: m.id === ai.model })));
+  $("#aiLog").replaceChildren(
+    ...(ai.log.length
+      ? ai.log.map((e) => el("li", `${when(e.t)} · ${e.feature} · ${e.items} items · ${e.model} · ${e.outcome}${e.testMode ? " · test mode" : ""}`))
+      : [el("li", "Nothing has been sent.")])
+  );
+  $("#askForm").hidden = !aiReady("search");
+  renderBenchControls();
+}
+
+/** The benchmark: made-up data only; runs in the service worker, and this panel just shows its progress. */
+let benchTimer = null;
+let bench = null;
+function renderBenchControls() {
+  const fill = (sel, fallback) => {
+    const keep = sel.value || fallback;
+    sel.replaceChildren(...ai.models.map((m) => el("option", m.label, { value: m.id })));
+    sel.value = ai.models.some((m) => m.id === keep) ? keep : ai.models[0].id;
+  };
+  if (!$("#benchA").options.length) {
+    fill($("#benchA"), AI.benchmarkModels[0]);
+    fill($("#benchB"), AI.benchmarkModels[1]);
+  }
+  const n = TASKS.length * 2;
+  $("#benchNote").textContent = `Uses made-up sample data only, not your browsing. Sends about ${n} requests to Google (up to ${n * 2} if retries are needed).`;
+  $("#benchRun").disabled = !ai.hasKey || bench?.state === "running";
+}
+let benchTouched = false;
+function renderBench(st) {
+  bench = st;
+  const running = st.state === "running";
+  // A run that was going when the extension restarted can be continued from its next task.
+  const stuck = (running && st.live === false) || st.state === "interrupted" || st.state === "failed";
+  $("#benchResume").hidden = !stuck;
+  if (st.models && !benchTouched) {
+    $("#benchA").value = st.models[0];
+    $("#benchB").value = st.models[1];
+  }
+  $("#benchRun").disabled = running || !ai.hasKey;
+  $("#benchCancel").hidden = !running || st.live === false;
+  const p = st.progress;
+  const text = {
+    none: "",
+    running: st.live === false ? "A run was going when the extension restarted. Press Resume to continue." : p ? `Running: ${p.task ?? ""} on ${st.models.indexOf(p.model) ? "model B" : "model A"} (${p.model}), ${Math.min(p.done + 1, p.total)}/${p.total} calls…` : "Running…",
+    done: "Finished.",
+    cancelled: "Cancelled. Partial results are shown.",
+    interrupted: "The run was interrupted (the extension restarted). Partial results are shown. Press Resume to continue from the next task.",
+    failed: "The run stopped because of an error. Partial results are shown.",
+  }[st.state];
+  $("#benchProgress").textContent = text ?? "";
+  $("#benchTable").replaceChildren();
+  const hasTable = st.table?.length && st.rows?.length;
+  if (hasTable) {
+    const table = el("table");
+    const head = el("tr");
+    head.append(el("th", ""), ...st.table.map((r) => el("th", r.label)));
+    table.append(head);
+    HEADERS.slice(1).forEach((h, i) => {
+      const tr = el("tr");
+      tr.append(el("th", h), ...st.table.map((r) => el("td", r.cells[i + 1])));
+      table.append(tr);
+    });
+    $("#benchTable").append(table);
+  }
+  $("#benchMd").hidden = !hasTable;
+  $("#benchJson").hidden = !hasTable;
+  clearTimeout(benchTimer);
+  if (running) benchTimer = setTimeout(pollBench, 1500);
+}
+async function pollBench() {
+  try {
+    renderBench(await send({ type: "benchStatus" }));
+  } catch {
+    benchTimer = setTimeout(pollBench, 3000);
+  }
+}
+$("#benchRun").addEventListener("click", run(async () => {
+  if ($("#benchA").value === $("#benchB").value) throw new Notice("Choose two different models.");
+  renderBench(await send({ type: "benchStart", a: $("#benchA").value, b: $("#benchB").value }));
+}));
+$("#benchA").addEventListener("change", () => (benchTouched = true));
+$("#benchB").addEventListener("change", () => (benchTouched = true));
+$("#benchResume").addEventListener("click", run(async () => renderBench(await send({ type: "benchResume" }))));
+$("#benchCancel").addEventListener("click", run(async () => renderBench(await send({ type: "benchCancel" }))));
+const copy = (text, done) => run(async () => {
+  await navigator.clipboard.writeText(text());
+  status(done);
+});
+$("#benchMd").addEventListener("click", copy(() => bench.markdown, "Table copied."));
+$("#benchJson").addEventListener("click", copy(() => JSON.stringify({ models: bench.models, startedAt: bench.startedAt, rows: bench.rows }, null, 2), "Raw results copied."));
+
 
 function renderSites() {
   $("#siteList").replaceChildren(
@@ -268,12 +548,15 @@ function render() {
   $("#recording").classList.toggle("paused", data.settings.paused);
   $("#paused").checked = data.settings.paused;
   renderSites();
+  renderAi();
   if (data.notice) status(data.notice);
 }
 
 async function refresh() {
   data = await send({ type: "overview" });
+  ai = await send({ type: "aiStatus" });
   render();
+  renderBench(await send({ type: "benchStatus" })); // shows the last result; reading it sends nothing
 }
 
 function show(next) {
@@ -286,7 +569,7 @@ function show(next) {
 function stop() {
   clearInterval(timer);
   timer = null;
-  $("#play").textContent = "Play";
+  inPlayer("#play").textContent = "Play";
 }
 function closePlayer() {
   stop();
@@ -304,11 +587,12 @@ function placePlayer() {
   else closePlayer(); // that space has gone
 }
 function drawFrame() {
-  const f = frames[Number($("#frame").value)];
-  $("#frameText").textContent = `${when(f.t)}: ${f.text}`;
+  const f = frames[Number(inPlayer("#frame").value)];
+  if (!f) return;
+  inPlayer("#frameText").textContent = `${when(f.t)}: ${f.text}`;
     // Only the tabs being replayed, from the first step to the last.
-  drawTimeline($("#replayTimeline"), { from: frames[0].t, to: frames.at(-1).t, spans: frameSpans }, f.t, undefined, when);
-  $("#frameTabs").replaceChildren(
+  drawTimeline(inPlayer("#replayTimeline"), { from: frames[0].t, to: frames.at(-1).t, spans: frameSpans }, f.t, undefined, when);
+  inPlayer("#frameTabs").replaceChildren(
     ...(f.tabs.length
       ? f.tabs.map((t) => el("li", `${t.active ? "▶ " : ""}${t.title}`, { className: t.active ? "active" : "" }))
       : [el("li", "No tabs were open at this step.")])
@@ -322,8 +606,8 @@ async function startReplay(id) {
   if (!found.frames.length) return status("Nothing to replay yet.");
   ({ frames, spans: frameSpans } = found);
   replayAt = id;
-  $("#frame").max = frames.length - 1;
-  $("#frame").value = 0;
+  inPlayer("#frame").max = frames.length - 1;
+  inPlayer("#frame").value = 0;
   player.hidden = false;
   placePlayer();
   drawFrame();
@@ -336,22 +620,22 @@ for (const b of document.querySelectorAll("nav button")) {
     await refresh();
   }));
 }
-$("#play").addEventListener("click", () => {
+inPlayer("#play").addEventListener("click", () => {
   if (timer) return stop();
-  if (Number($("#frame").value) >= frames.length - 1) $("#frame").value = 0;
-  $("#play").textContent = "Pause";
+  if (Number(inPlayer("#frame").value) >= frames.length - 1) inPlayer("#frame").value = 0;
+  inPlayer("#play").textContent = "Pause";
   // One step per change, so idle time is skipped.
   timer = setInterval(() => {
-    const next = Number($("#frame").value) + 1;
+    const next = Number(inPlayer("#frame").value) + 1;
     if (next >= frames.length) return stop();
-    $("#frame").value = next;
+    inPlayer("#frame").value = next;
     drawFrame();
-  }, Number($("#speed").value));
+  }, Number(inPlayer("#speed").value));
 });
-$("#frame").addEventListener("input", drawFrame);
-$("#speed").addEventListener("change", stop);
-$("#closePlayer").addEventListener("click", closePlayer);
-$("#frameRestore").addEventListener("click", run(() => act({ type: "restoreFrame", id: replayAt, seq: frames[Number($("#frame").value)].seq }, report)));
+inPlayer("#frame").addEventListener("input", drawFrame);
+inPlayer("#speed").addEventListener("change", stop);
+inPlayer("#closePlayer").addEventListener("click", closePlayer);
+inPlayer("#frameRestore").addEventListener("click", run(() => act({ type: "restoreFrame", id: replayAt, seq: frames[Number(inPlayer("#frame").value)].seq }, report)));
 
 $("#newSpace").addEventListener("submit", run(async () => {
   await send({ type: "createWorkspace", name: $("#spaceName").value, keys: ticked() });
@@ -383,8 +667,7 @@ $("#newPoint").addEventListener("submit", run(async () => {
   await act({ type: "checkpoint", name: $("#pointName").value }, "Checkpoint saved.");
   $("#pointName").value = "";
 }));
-$("#searchForm").addEventListener("submit", run(async () => {
-  const r = await send({ type: "search", q: $("#q").value, day: $("#day").value });
+function renderResults(r) {
   const rows = [
     ...r.workspaces.map((w) => {
       const li = card();
@@ -398,6 +681,61 @@ $("#searchForm").addEventListener("submit", run(async () => {
     }),
   ];
   $("#results").replaceChildren(...(rows.length ? rows : [el("li", "No matches.")]));
+}
+$("#searchForm").addEventListener("submit", run(async () => renderResults(await send({ type: "search", q: $("#q").value, day: $("#day").value }))));
+
+/** Test mode stopped after the damaged first reply: show the problem and wait. Nothing is sent until the button is pressed. */
+function pausedView(m, retry) {
+  const pre = el("pre", "");
+  pre.textContent = m.raw;
+  pre.className = "raw";
+  return [
+    el("p", `Invalid (damaged on purpose by Test mode): ${m.error}`),
+    pre,
+    button("Retry once with this error", retry),
+  ];
+}
+
+/** Ask in plain words. Shows what will be sent first, then the validated answer. */
+async function askSearch(q, resume) {
+  const box = $("#aiBox");
+  if (!ai.accepted.search) {
+    box.replaceChildren(await previewBlock({ feature: "search", q }, () => askSearch(q), () => box.replaceChildren()));
+    return;
+  }
+  aiRuns.get("search")?.cancel();
+  const note = el("small", "Asking AI…");
+  box.replaceChildren(note, button("Cancel", () => aiRuns.get("search")?.cancel()));
+  aiRuns.set("search", openPort({ type: "run", feature: "search", q, ...resume }, {
+    start: (m) => {
+      ai.breakNext = false;
+      $("#aiBreak").checked = false;
+      note.textContent = `Asking AI about ${m.count} pages…`;
+    },
+    retry: () => (note.textContent = "Checking the answer again…"),
+    done: (m) => {
+      $("#results").replaceChildren(); // a plain search shown after an earlier failure is out of date now
+      const cards = m.result.matches.map((x) => {
+        const li = card();
+        li.append(el("strong", x.title), el("small", `${x.host} · ${x.confidence} confidence`), el("div", x.reason), button("Go to that time", () => goTo(x.t)));
+        return li;
+      });
+      const list = el("ul");
+      list.append(...(cards.length ? cards : [el("li", "AI found nothing that fits.")]));
+      box.replaceChildren(list, ...(m.result.note ? [el("small", m.result.note)] : []), rawBox(m.trace));
+    },
+    cancelled: () => box.replaceChildren(el("small", "Cancelled.")),
+    paused: (m) => box.replaceChildren(...pausedView(m, () => askSearch(q, { retryError: m.error, priorRaw: m.raw }))),
+    error: (m) => {
+      box.replaceChildren(el("p", m.message), ...(m.detail ? [el("small", m.detail)] : []), ...(m.retry ? [button("Retry", () => askSearch(q))] : []), el("small", "Showing a normal search instead."), rawBox(m.trace));
+      run(async () => renderResults(await send({ type: "search", q, day: "" })))();
+    },
+  }));
+}
+$("#askForm").addEventListener("submit", run(async () => {
+  const q = $("#ask").value.trim();
+  if (!q) throw new Notice("Type a question first.");
+  await askSearch(q);
 }));
 $("#paused").addEventListener("change", run(() => act({ type: "settings", paused: $("#paused").checked }, "Saved.")));
 $("#excludeForm").addEventListener("submit", run(async () => {
@@ -406,6 +744,45 @@ $("#excludeForm").addEventListener("submit", run(async () => {
   clearShown();
   await refresh();
   status(added ? `Added ${site}.` : `${site} is already listed.`);
+}));
+const setAi = (change, done) => run(async () => {
+  ai = await send({ type: "aiSettings", ...change });
+  renderAi();
+  if (done) status(done);
+});
+$("#aiOn").addEventListener("change", run(async () => {
+  await setAi({ on: $("#aiOn").checked }, $("#aiOn").checked ? "AI is on. Add a key, then choose what to use." : "AI is off.")();
+}));
+$("#aiSearch").addEventListener("change", () => setAi({ search: $("#aiSearch").checked })());
+$("#aiRecap").addEventListener("change", () => setAi({ recap: $("#aiRecap").checked })());
+$("#aiBreak").addEventListener("change", () => setAi({ breakNext: $("#aiBreak").checked })());
+$("#aiModel").addEventListener("change", () => setAi({ model: $("#aiModel").value })());
+$("#aiKeyForm").addEventListener("submit", run(async () => {
+  ai = await send({ type: "aiSaveKey", key: $("#aiKey").value });
+  $("#aiKey").value = ""; // the key is never kept in the page
+  renderAi();
+  status("Key saved.");
+}));
+$("#aiKeyClear").addEventListener("click", run(async () => {
+  ai = await send({ type: "aiClearKey" });
+  renderAi();
+  status("Key removed.");
+}));
+$("#aiTest").addEventListener("click", run(async () => {
+  const out = $("#aiTestResult");
+  $("#aiTest").disabled = true;
+  out.textContent = "Testing…";
+  try {
+    const r = await Promise.race([
+      send({ type: "aiTestKey", sentAt: Date.now() }),
+      new Promise((_, no) => setTimeout(() => no(new Notice("The background service did not answer in 40 seconds. Reload the extension and try again.")), 40_000)),
+    ]);
+    out.textContent = r.message + (r.detail ? ` (${r.detail})` : "");
+  } catch (err) {
+    out.textContent = err instanceof Notice ? err.message : FALLBACK;
+  } finally {
+    $("#aiTest").disabled = false;
+  }
 }));
 $("#scroll").addEventListener("click", run(async () => {
   const granted = await chrome.permissions.request({ origins: ["http://*/*", "https://*/*"] });

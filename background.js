@@ -1,7 +1,10 @@
 import { createApp } from "./core/app.js";
 import { idbDb } from "./core/db.js";
+import { createGemini } from "./core/gemini.js";
+import { servePort } from "./core/aiport.js";
 
-const app = createApp(chrome, idbDb());
+// The key is kept in extension storage and used only here, never sent to the panel.
+const app = createApp(chrome, idbDb(), { ai: createGemini(chrome.storage.local) });
 
 // Coalesce bursts: many events in a moment become one pass over the browser.
 let timer = null;
@@ -42,6 +45,10 @@ const schedule = () => {
 chrome.runtime.onInstalled.addListener(schedule);
 chrome.runtime.onStartup.addListener(schedule);
 chrome.alarms.onAlarm.addListener((a) => (a.name === "prune" ? app.prune() : record()));
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === "chronos-ai" && port.sender?.id === chrome.runtime.id) servePort(app, port);
+});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id) return false;

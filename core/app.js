@@ -3,7 +3,9 @@ import { restoreSnapshot } from "./restore.js";
 import { tabsOf, toSnapshot, compare, emptyState, visibleState, applyAll } from "./state.js";
 import { recap, replay, spans, visibleEvents, eventsFor } from "./story.js";
 import { normalizeUrl, isExcluded, siteFrom } from "./url.js";
-
+import { UserError, mask } from "./errors.js";
+import { createAiFeatures } from "./aifeatures.js";
+import { createBenchmark } from "./benchmark/runner.js";
 const UNDO_MS = 10 * 60_000;
 const SCROLL = "pendingScroll";
 
@@ -17,12 +19,12 @@ export function createApp(chrome, db, options = {}) {
 
   const name = (value) => {
     const clean = String(value ?? "").trim().slice(0, 80);
-    if (!clean) throw new Error("Please enter a name.");
+    if (!clean) throw new UserError("Please enter a name.");
     return clean;
   };
   const workspace = async (id) => {
     const ws = await db.get("workspaces", id);
-    if (!ws) throw new Error("Workspace not found.");
+    if (!ws) throw new UserError("Workspace not found.");
     return ws;
   };
   const put = (store, value) => rec.locked(() => db.commit([{ store, put: value }]));
@@ -88,7 +90,7 @@ export function createApp(chrome, db, options = {}) {
     await rec.sync();
     // Recorded data only: while paused, nothing browsed since may be stored.
     const { state, t, branch } = await rec.getHead();
-    if (!tabsOf((await view()).state(state)).length) throw new Error("There are no web tabs to save.");
+    if (!tabsOf((await view()).state(state)).length) throw new UserError("There are no web tabs to save.");
     const cp = { id: makeKey(), t: Math.max(now(), t), name: label, state, branch };
     await put("checkpoints", cp);
     return cp.id;
@@ -96,10 +98,10 @@ export function createApp(chrome, db, options = {}) {
 
   /** Open a saved state in new windows. Nothing already open is closed. */
   async function restore(id, state, { branchFrom } = {}) {
-    if (busy.has(id)) throw new Error("That restore is already running.");
+    if (busy.has(id)) throw new UserError("That restore is already running.");
     busy.add(id);
     try {
-      if (!tabsOf(state).length) throw new Error("There was nothing open to restore.");
+      if (!tabsOf(state).length) throw new UserError("There was nothing open to restore.");
       await rec.sync(); // record what happened before any new branch starts
       const report = await rec.locked(async () => {
         const head = await rec.getHead();
@@ -150,14 +152,22 @@ export function createApp(chrome, db, options = {}) {
   async function pick({ checkpointId, at }) {
     if (checkpointId) {
       const cp = await db.get("checkpoints", checkpointId);
-      if (!cp) throw new Error("Checkpoint not found.");
+      if (!cp) throw new UserError("Checkpoint not found.");
       return { state: (await view()).state(cp.state), t: cp.t };
     }
-    if (!Number.isFinite(at)) throw new Error("Choose a time.");
+    if (!Number.isFinite(at)) throw new UserError("Choose a time.");
     return { state: (await view()).state(await rec.stateAt(at)), t: at };
   }
 
+  const features = createAiFeatures({
+    ai: options.ai, db, rec, now, view, history, keysOf, workspace,
+    clock: options.clock ?? (() => performance.now()), waits: options.aiWaits,
+  });
+
+  const bench = createBenchmark({ ai: options.ai, db, clock: options.clock ?? (() => performance.now()), now: options.benchNow ?? (() => Date.now()), pauseMs: options.benchPauseMs, waits: options.aiWaits, keepAlive: () => chrome.runtime?.getPlatformInfo?.(), heartbeatMs: options.benchHeartbeatMs });
   const handlers = {
+    ...features.handlers,
+    ...bench.handlers,
     async overview() {
       await rec.sync();
       const head = await rec.getHead();
@@ -191,7 +201,7 @@ export function createApp(chrome, db, options = {}) {
       const label = name(m.name);
       await rec.sync();
       const tabs = await openTabs(m.keys ?? []);
-      if (!tabs.length) throw new Error("Tick at least one open tab.");
+      if (!tabs.length) throw new UserError("Tick at least one open tab.");
       const ws = { id: makeKey(), name: label, createdAt: now(), lastUsedAt: now(), tabs };
       await put("workspaces", ws);
       return ws.id;
@@ -201,7 +211,7 @@ export function createApp(chrome, db, options = {}) {
       const ws = await workspace(m.id);
       const have = keysOf(ws);
       const extra = (await openTabs(m.keys ?? [])).filter((t) => !have.has(t.key));
-      if (!extra.length) throw new Error("Tick an open tab that is not already in it.");
+      if (!extra.length) throw new UserError("Tick an open tab that is not already in it.");
       await put("workspaces", { ...ws, tabs: [...ws.tabs, ...extra], lastUsedAt: now() });
     },
     async removeTab(m) {
@@ -247,7 +257,7 @@ export function createApp(chrome, db, options = {}) {
       const keys = m.id ? keysOf(await workspace(m.id)) : null;
       const { events, start } = await history();
       const step = events.findIndex((e) => e.seq === m.seq);
-      if (step < 0) throw new Error("That step is no longer in history.");
+      if (step < 0) throw new UserError("That step is no longer in history.");
       const then = (await view()).state(applyAll(start, events.slice(0, step + 1)));
       const state = {
         // A group's name can be recorded just after the step, at the same time.
@@ -256,7 +266,7 @@ export function createApp(chrome, db, options = {}) {
           .map((w) => ({ ...w, tabs: w.tabs.filter((t) => !keys || keys.has(t.key)) }))
           .filter((w) => w.tabs.length),
       };
-      if (!state.windows.length) throw new Error("No tabs were open at this step, so nothing was opened.");
+      if (!state.windows.length) throw new UserError("No tabs were open at this step, so nothing was opened.");
       const result = await restore(`step:${m.seq}`, state, { branchFrom: events[step].t });
       if (m.id) await put("workspaces", { ...(await workspace(m.id)), lastUsedAt: now() });
       return result;
@@ -286,7 +296,7 @@ export function createApp(chrome, db, options = {}) {
         groups: state.groups,
         windows: state.windows.map((w) => ({ ...w, tabs: w.tabs.filter((x) => gone.has(x.key)) })).filter((w) => w.tabs.length),
       };
-      if (!missing.windows.length) throw new Error("Nothing is missing: every tab from then is open.");
+      if (!missing.windows.length) throw new UserError("Nothing is missing: every tab from then is open.");
       return restore(`rollback:${t}`, missing, { branchFrom: t });
     },
     checkpoint: (m) => checkpoint(name(m.name)),
@@ -326,7 +336,7 @@ export function createApp(chrome, db, options = {}) {
     },
     async excludeSite(m) {
       const site = siteFrom(m.site);
-      if (!site) throw new Error("That is not a site. Type one like example.com, or paste a web link.");
+      if (!site) throw new UserError("That is not a site. Type one like example.com, or paste a web link.");
       const s = await rec.getSettings();
       const added = !s.excluded.includes(site);
       if (added) await put("meta", { ...s, excluded: [...s.excluded, site] });
@@ -343,12 +353,14 @@ export function createApp(chrome, db, options = {}) {
 
   async function handle(message) {
     try {
-      if (!Object.hasOwn(handlers, message?.type)) throw new Error("Unknown request.");
+      if (!Object.hasOwn(handlers, message?.type)) throw new UserError("Unknown request.");
       return { ok: true, data: await handlers[message.type](message) };
     } catch (err) {
-      return { ok: false, error: err.message };
+      if (err instanceof UserError) return { ok: false, error: err.message };
+      console.error("CHRONOS:", mask(err?.stack ?? err));
+      return { ok: false, error: "Something went wrong. Please try again." };
     }
   }
 
-  return { handle, applyScroll, sync: rec.sync, prune: rec.prune, recorder: rec };
+  return { handle, applyScroll, sync: rec.sync, prune: rec.prune, recorder: rec, ai: { run: features.run }, benchmark: bench };
 }

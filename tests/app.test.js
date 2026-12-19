@@ -715,3 +715,20 @@ test("restore from a replay step opens only what that step shows", async () => {
   await call("excludeSite", { site: "other.com" });
   equal((await call("restoreFrame", { seq: all.seq })).tabs, 2);
 });
+
+test("an unexpected failure shows a plain message, while intended messages stay", async () => {
+  const { f, app } = setup();
+  const log = console.error;
+  const logged = [];
+  console.error = (...a) => logged.push(a);
+  try {
+    f.chrome.windows.getAll = async () => {
+      throw new TypeError("Cannot set properties of null (setting 'textContent')");
+    };
+    equal(await app.handle({ type: "overview" }), { ok: false, error: "Something went wrong. Please try again." });
+    equal(logged.length, 1);
+    equal(await app.handle({ type: "createWorkspace", name: " " }), { ok: false, error: "Please enter a name." });
+  } finally {
+    console.error = log;
+  }
+});

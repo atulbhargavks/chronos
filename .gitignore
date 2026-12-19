@@ -17,3 +17,11 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Output of tools/gemini-probe.py, if you save it
+tools/*.out
+tools/*.log
+
+# Screen recordings
+*.mp4
+*.mov

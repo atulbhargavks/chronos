@@ -46,6 +46,8 @@
 
   <section id="search" hidden>
     <form id="searchForm"><input id="q" type="search" placeholder="e.g. claude code" aria-label="Search text"><input id="day" type="date" aria-label="Day"><button>Search</button></form>
+    <form id="askForm" hidden><input id="ask" maxlength="500" placeholder="Ask in plain words, e.g. the page about cheap flights" aria-label="Ask in plain words"><button>Ask AI</button></form>
+    <div id="aiBox"></div>
     <ul id="results"></ul>
   </section>
 
@@ -55,7 +57,33 @@
     <form id="excludeForm"><input id="site" placeholder="type a site or paste a link" aria-label="Site never recorded"><button>Add</button></form>
     <ul id="siteList"></ul>
     <button id="scroll">Remember scroll position</button>
-    <p>Everything stays on this computer. Incognito windows are never recorded.</p>
+    <h2>AI (optional)</h2>
+    <label><input id="aiOn" type="checkbox"> Turn AI on</label>
+    <div id="aiOptions" hidden>
+      <label><input id="aiSearch" type="checkbox"> Plain-words search</label>
+      <label><input id="aiRecap" type="checkbox"> Smart recap of a space</label>
+      <label><input id="aiBreak" type="checkbox"> Test mode: break the next AI answer once</label>
+      <small>For demos: the next answer is damaged on purpose to show the check and the retry. It turns itself off after one use.</small>
+      <form id="aiKeyForm"><input id="aiKey" type="password" autocomplete="off" placeholder="Paste your Gemini key" aria-label="Gemini key"><button>Save key</button><button type="button" id="aiKeyClear">Clear</button></form>
+      <p id="aiKeyState"></p>
+      <label>Model <select id="aiModel"></select></label>
+      <button type="button" id="aiTest">Test key</button>
+      <p id="aiTestResult" role="status"></p>
+      <h2>Benchmark</h2>
+      <label>Model A <select id="benchA"></select></label>
+      <label>Model B <select id="benchB"></select></label>
+      <button type="button" id="benchRun">Run benchmark</button>
+      <button type="button" id="benchResume" hidden>Resume</button>
+      <button type="button" id="benchCancel" hidden>Cancel</button>
+      <p id="benchNote"></p>
+      <p id="benchProgress" role="status"></p>
+      <div id="benchTable" class="scroll"></div>
+      <button type="button" id="benchMd" hidden>Copy table</button>
+      <button type="button" id="benchJson" hidden>Copy raw results (JSON)</button>
+      <h2>Send log</h2>
+      <ul id="aiLog"></ul>
+    </div>
+    <p>Stays on this computer unless you turn AI on; then only the titles and sites shown in the preview are sent. Incognito windows are never recorded.</p>
   </section>
 
   <section id="player" hidden aria-label="Replay">
