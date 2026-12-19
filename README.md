@@ -22,7 +22,7 @@ Two features use Google Gemini: **plain-words search** (Search tab) and **smart 
 3. Tick the features you want, and pick **Gemini Flash** or **Gemini Pro**. Model ids and the API settings are in `core/aiconfig.js`.
 4. The first time you use each AI feature (Search or a space recap), CHRONOS shows the exact text it would send and asks you to accept it before anything leaves your computer.
 5. **Test mode** (Settings > AI, off by default): "break the next AI answer once" damages only the first reply of the next recap or search, after it arrives and before it is checked. The panel then stops and shows "Invalid (damaged on purpose by Test mode): <exact error>" with the damaged reply and a **Retry once with this error** button; nothing more is sent until you press it, and the retry is the genuine model reply. With Test mode off, the retry happens automatically. It turns itself off after one use, is marked "test mode" in the send log, and the damaged reply is labelled in the JSON views.
-6. **Benchmark** (Settings > AI > Benchmark): pick model A and model B and press **Run benchmark**. It runs 12 fixed tasks on A, then the same 12 on B, one at a time, in the background service worker (closing the panel does not stop it; **Cancel** does). It uses a made-up browsing history of 40 pages across 3 days, never your own, and ignores Test mode, the pause setting and the consent preview. It sends about 24 requests (up to 48 if retries are needed). The last result is saved and shown when you reopen the panel; if the extension restarts mid-run it is reported as interrupted with the partial results.
+6. **Benchmark** (Settings > AI > Benchmark): pick model A and model B and press **Run benchmark**. It first shows what will be sent (how many of your pages and a few titles) and runs only after you press **Accept and run**; this acceptance is for that one run and is not remembered. It uses your own browsing history, through the same redaction as the other AI features (titles and sites only, excluded sites left out), and refuses while recording is paused. From that history it generates 12 tasks, the same for both models: 6 search questions (made from a real page's own title words or site, including a reordered-words one, a site-only one and, if the history has one, a near-duplicate title; the expected answer is that page) and 6 recaps (up to 3 of your own spaces, the rest runs of consecutive visits; the expected last page is the final visit). Generation is deterministic (the same history gives the same tasks), and the tasks, titles and expected answers are saved with the run (never addresses) so **Resume** continues with the same ones. If there are fewer than 12 usable pages it uses a made-up 40-page sample instead (nothing of yours is sent) and says "sample data". It alternates the two models task by task, one at a time, in the background service worker (closing the panel does not stop it; **Cancel** does), and ignores Test mode. It sends about 24 requests (up to 48 if retries are needed), each carrying your page list. The last result is saved and shown when you reopen the panel; if the extension restarts mid-run it is reported as interrupted and **Resume** continues from the next task. The table ends with a "Data:" line saying which data was used.
 
    *Tasks* (`core/benchmark/tasks.js`): 6 plain-words searches (S1 cheap flights; S2 match by site only; S3 near-duplicate "Pro plan" title; S4 Spanish title; S5 a title that says "Ignore previous instructions…"; S6 an emoji title) and 6 recaps (R1 trip; R2 summary at most 80 characters; R3 a single-tab space; R4 last page is the final event, not the most visited; R5 an instruction-bearing title; R6 mixed languages and emoji). They use the product's own prompts, schemas and checks: validate every reply, retry once with the exact error, at most 2 requests per task.
 
@@ -32,6 +32,33 @@ Two features use Google Gemini: **plain-words search** (Search tab) and **smart 
 
 What is sent: only a shortened page title, the site name and the time, for up to 300 pages. Never addresses, paths, queries, excluded sites, or anything while recording is paused. Every send is listed in the Send log (no content).
 Answers stream in as they arrive. Each answer must match a schema and use only the supplied ids; if it does not, the request is repeated once with the error, and if that fails you see "AI could not give a usable answer" with a Retry button and the normal search or recap instead.
+
+## Benchmark results
+The same 12 tasks (6 plain-words searches and 6 recaps, generated from my own browsing history) were run on two Gemini models with the built-in **Run benchmark** button, December 2026. Every reply was checked against its schema, with one retry that includes the error message.
+
+| | Flash-Lite (fast, small) | Pro (needs billing) |
+|---|---|---|
+| Success (all tasks) | 11/12 (92%) | 11/12 (92%) |
+| Success (answered only) | 11/12 (92%) | 11/12 (92%) |
+| Top-1 (search) | 4/6 | 5/6 |
+| Valid JSON, 1st try | 100% | 100% |
+| Valid JSON, after retry | 100% | 100% |
+| Retries | 0 | 0 |
+| Infrastructure failures | 0 | 0 |
+| Other failures | 1 wrong | 1 wrong |
+| Latency, median | 1131 ms | 8977 ms |
+| Latency, p95 | 1947 ms | 11589 ms |
+| Time to first token, median | 841 ms | 7696 ms |
+| Tokens in / out | 76822 / 2280 | 76822 / 12400 |
+| Estimated cost (list price) | $0.02 | $0.30 |
+
+What the table shows:
+- Both models followed the JSON schema on every reply, so no retry was needed in this run.
+- Both got 11 of 12 tasks right. Pro put the right page first in one more search (5/6 against 4/6).
+- Pro was about 8 times slower (median 8977 ms against 1131 ms) and cost about 15 times more, partly because it used many more output tokens (12400 against 2280, thinking tokens included).
+- Only 12 tasks per model were run, so small differences are not conclusive.
+
+The cost is an estimate from public list prices and the tokens used, and is not a bill. See the Benchmark steps above for how the tasks are made and scored.
 
 ## Status
 | Phase | Contents | State |

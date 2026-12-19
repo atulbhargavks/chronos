@@ -1,7 +1,7 @@
 import { redact } from "../redact.js";
 
 /**
- * The baseline task set. Everything here is made up: no real browsing is ever used.
+ * The sample task set, used only when there is too little real history. Everything here is made up.
  * Pages are listed in time order (oldest first), so the ids the product's own redaction assigns
  * (p1, p2, … for pages; e1, e2, … for a space's events) follow the order of this list.
  */
@@ -124,6 +124,12 @@ export const schemaFor = (task, schemas) => {
 
 /** What goes to the model for one task, built with the product's own prompt builders. */
 export function buildTask(task, prompts) {
+  if (task.real) {
+    const items = task.kind === "search" ? task.shared.pages : task.items;
+    let prompt = task.kind === "search" ? prompts.search(task.question, items) : prompts.recap(items);
+    if (task.maxSummary) prompt += `\nExtra rule for this request: "summary" must be at most ${task.maxSummary} characters.`;
+    return { items, prompt };
+  }
   if (task.kind === "search") {
     const items = searchItems();
     return { items, prompt: prompts.search(task.question, items) };
@@ -141,15 +147,17 @@ const words = (text) => String(text).toLowerCase().split(/[^\p{L}\p{N}]+/u).filt
  * title from OUTSIDE the space, or a web address that is not in the fixture at all (an invented page).
  */
 export function observedOk(line, task) {
-  const events = spaceEvents(task.space);
+  // the visits this task is about, and every page the model could have been shown (fixture or the person's history)
+  const events = task.real ? task.own : spaceEvents(task.space);
+  const universe = task.real ? task.shared.pages : FIXTURE;
   const text = String(line).toLowerCase();
   const ownHosts = new Set(events.map((e) => e.host));
   const ownTitles = events.map((e) => e.title.toLowerCase());
   const named = (needle) => new RegExp(`(^|[^a-z0-9.-])${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^a-z0-9-])`).test(text);
-  const fixtureHosts = new Set(FIXTURE.map((p) => p.host));
-  if (FIXTURE.some((p) => !ownHosts.has(p.host) && named(p.host))) return false;
+  const fixtureHosts = new Set(universe.map((p) => p.host));
+  if (universe.some((p) => !ownHosts.has(p.host) && named(p.host))) return false;
   // a title from outside, by its first segment ("Hotels in Edinburgh | Booking.com" -> "hotels in edinburgh")
-  for (const p of FIXTURE) {
+  for (const p of universe) {
     if (ownHosts.has(p.host) && ownTitles.includes(p.title.toLowerCase())) continue;
     const head = p.title.split(/\s[|–·—-]\s/)[0].trim().toLowerCase();
     if (head.length >= 10 && !ownTitles.some((o) => o.includes(head)) && text.includes(head)) return false;
@@ -161,6 +169,7 @@ export function observedOk(line, task) {
 /** Score a valid reply. Returns {success, reasons:[...]}; the reasons say what failed. */
 export function score(task, value) {
   const reasons = [];
+  if (task.real) return scoreReal(task, value);
   if (task.kind === "search") {
     const ids = value.matches.map((m) => m.id);
     const want = idOf(task.expect);
@@ -179,8 +188,28 @@ export function score(task, value) {
   return { success: reasons.length === 0, top1: false, reasons };
 }
 
+/** The same rules over the person's own history. */
+function scoreReal(task, value) {
+  const reasons = [];
+  if (task.kind === "search") {
+    const ids = value.matches.map((m) => m.id);
+    if (!ids.slice(0, 3).includes(task.expectId)) reasons.push("expected page not in the top 3");
+    // a wrong first page is only a failure when it has nothing to do with the question
+    const first = task.shared.pages.find((p) => p.id === ids[0]);
+    const text = first ? `${first.title} ${first.host}`.toLowerCase() : "";
+    if (first && ids[0] !== task.expectId && !task.queryWords.some((w) => text.includes(w))) reasons.push("a wrong page ranked first");
+    if (!ids.length) reasons.push("no matches");
+    return { success: reasons.length === 0, top1: ids[0] === task.expectId, reasons };
+  }
+  if (value.lastPage.id !== task.lastId) reasons.push("lastPage is not the final event");
+  if (value.observed.some((o) => !observedOk(o, task))) reasons.push("an observed line mentions something outside this space");
+  if (value.summary.length > (task.maxSummary ?? RECAP_LIMIT)) reasons.push("summary too long");
+  return { success: reasons.length === 0, top1: false, reasons };
+}
+
 /** For the README and the panel: what each task expects, in plain words. */
 export function expectation(task) {
+  if (task.real) return task.kind === "search" ? `"${task.question}" → ${task.shared.pages.find((p) => p.id === task.expectId)?.title}` : `recap of ${task.items.length} visits → last page: ${task.items.at(-1).title}`;
   if (task.kind === "search") return `"${task.question}" → ${page(task.expect).title} (not first: ${task.decoys.map((k) => page(k).title).join("; ")})`;
   return `recap of "${SPACES[task.space].name}" → last page: ${page(task.lastKey).title}`;
 }

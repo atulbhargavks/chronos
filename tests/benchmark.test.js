@@ -5,6 +5,7 @@ import { memoryDb } from "../core/db.js";
 import { PRODUCT } from "../core/aifeatures.js";
 import { AI } from "../core/aiconfig.js";
 import { FIXTURE, TASKS, buildTask, searchItems, recapItems, spaceEvents, score, expectation } from "../core/benchmark/tasks.js";
+import { generateTasks } from "../core/benchmark/real.js";
 import { runOne } from "../core/benchmark/runner.js";
 import { createGemini as realCreate } from "../core/gemini.js";
 import { median, percentile, summarize, costOf, toMarkdown, tableRows } from "../core/benchmark/metrics.js";
@@ -167,10 +168,9 @@ const AB = { a: "gemini-3.1-flash-lite", b: "gemini-3.8-flash" };
 const on = (call) => call("aiSettings", { on: true });
 const hangUntilAbort = (signal) => new Promise((_, no) => signal.addEventListener("abort", () => no(new DOMException("Aborted", "AbortError"))));
 
-test("B6 a full run: 24 calls alternating A and B, results saved, table and Markdown, only made-up data, Test mode and pause ignored", async () => {
+test("B6 a full run: 24 calls alternating A and B, results saved, table and Markdown, only made-up data, Test mode ignored", async () => {
   const { app, db, client, call } = boot((t) => smart(t));
   await app.sync();
-  await call("settings", { paused: true }); // recording paused: the benchmark does not care
   await call("aiSettings", { on: true, breakNext: true }); // Test mode armed: not used up, nothing damaged
   equal((await call("benchStatus")).state, "none");
   const started = await call("benchStart", AB);
@@ -299,4 +299,146 @@ test("B13 a real 503 body (code, status UNAVAILABLE, message) is busy in the ben
   await g.setKey("test-key-not-real-0000000000");
   const r = await runOne({ client: g, model: AB.a, task: byId.S1, clock });
   equal([r.failure, r.success, urls.length], ["busy", false, 2]);
+});
+
+// ---- the benchmark on the person's own history ----
+const TITLES = ["Rust ownership and borrowing explained", "Rust ownership and lifetimes cheat sheet", "Sourdough starter feeding schedule", "Lisbon tram routes and tickets", "Kubernetes pod networking deep dive", "Quarterly budget planning template", "Mechanical keyboard switch guide", "Marathon training plan for beginners", "Guitar chord progressions for songwriting", "Houseplant watering frequency chart", "Photography exposure triangle basics", "Chess opening principles for beginners", "Electric bicycle battery maintenance", "Origami crane folding instructions"];
+const T0 = Date.UTC(2026, 11, 7, 9);
+const mkPages = (titles) => titles.map((title, i) => ({ id: `p${i + 1}`, title, host: `site${i + 1}.example.net`, t: T0 + i * 60_000, time: new Date(T0 + i * 60_000).toISOString().slice(0, 16) + "Z" }));
+const mkSource = (titles = TITLES) => {
+  const pages = mkPages(titles);
+  return { paused: false, pages, spaces: [{ items: pages.slice(3, 7).map((p, i) => ({ ...p, id: `e${i + 1}`, action: "opened" })) }] };
+};
+
+/** Answers from the prompt itself: search finds the first page sharing a word with the question; recap names the last visit. */
+function echoClient(extra = () => {}) {
+  const prompts = [];
+  return {
+    prompts,
+    hasKey: async () => true, setKey: async () => {}, clearKey: async () => {},
+    async stream({ prompt, onDelta, budget }) {
+      budget.left--;
+      prompts.push(prompt);
+      const at = prompt.lastIndexOf(" (JSON): ");
+      const items = JSON.parse(prompt.slice(at + 9).split("\n")[0]);
+      let out;
+      if (prompt.includes("Pages (JSON)")) {
+        const q = prompt.match(/Question: (".*")\n/)[1].toLowerCase();
+        const hit = items.find((x) => x.title.toLowerCase().split(/\W+/).some((w) => w.length >= 4 && q.includes(w)));
+        out = { matches: hit ? [{ id: hit.id, reason: "shares a word", confidence: "medium" }] : [], note: "" };
+      } else {
+        out = { summary: "A short session.", observed: [], inferred: [], lastPage: { id: items.at(-1).id, title: items.at(-1).title } };
+      }
+      await extra(prompt);
+      const text = JSON.stringify(out);
+      onDelta(text);
+      return { text, usage: { in: 10, out: 5 } };
+    },
+  };
+}
+/** A real app with a recorded history: each [url, title] is opened a minute after the one before. */
+async function historyApp(pages, { client = echoClient(), excluded = [], options = {} } = {}) {
+  const f = fakeChrome();
+  const db = memoryDb();
+  let t = T0;
+  const app = createApp(f.chrome, db, { now: () => t, ai: client, benchPauseMs: 0, clock, aiWaits: { first: () => 5000, idle: 5000 }, ...options });
+  const call = async (type, m = {}) => { const r = await app.handle({ type, ...m }); if (!r.ok) throw new Error(r.error); return r.data; };
+  for (const [url, title] of pages) {
+    const [tab] = f.open(url);
+    tab.title = title;
+    t += 60_000;
+    await app.sync();
+  }
+  for (const site of excluded) await call("excludeSite", { site });
+  await call("aiSettings", { on: true });
+  return { app, db, f, client, call };
+}
+const urlsOf = (titles) => titles.map((title, i) => [`https://site${i + 1}.example.net/private/path?q=secret${i}`, title]);
+
+test("B14 tasks from history: deterministic, expected answers come from the page itself, scoring follows the same rules", () => {
+  const a = generateTasks(mkSource());
+  const b = generateTasks(mkSource());
+  equal(JSON.stringify(a), JSON.stringify(b));
+  equal(a.tasks.map((t) => t.id), ["S1", "S2", "S3", "S4", "S5", "S6", "R1", "R2", "R3", "R4", "R5", "R6"]);
+  const search = a.tasks.filter((t) => t.kind === "search");
+  equal(new Set(search.map((t) => t.expectId)).size, 6);
+  for (const t of search) {
+    const page = a.shared.pages.find((p) => p.id === t.expectId);
+    ok(t.queryWords.some((w) => `${page.title} ${page.host}`.toLowerCase().includes(w)), `${t.id} ${t.question}`);
+    ok(t.question.length > 10);
+  }
+  ok(search.some((t) => /site\d+\.example\.net/.test(t.question)), "one question by site only");
+  ok(search.some((t) => t.style === "near-duplicate" && /borrowing|lifetimes/.test(t.question)), "the near-duplicate pair");
+  const recap = a.tasks.filter((t) => t.kind === "recap");
+  equal(recap.every((t) => t.lastId === `e${t.items.length}` && t.items.every((x, i) => x.id === `e${i + 1}`)), true);
+  equal(recap.filter((t) => t.note === "one of your spaces").length, 1);
+  ok(recap.every((t) => t.items.length >= 2));
+  equal(generateTasks(mkSource(TITLES.slice(0, 11))), null); // too little history: the caller uses the sample
+  // scoring: top 3 and not a clearly wrong first page; Top-1 separate
+  const t = { ...search[0], shared: a.shared };
+  const other = a.shared.pages.find((p) => p.id !== t.expectId && !t.queryWords.some((w) => `${p.title} ${p.host}`.toLowerCase().includes(w)));
+  const reply = (...ids) => ({ matches: ids.map((id) => ({ id, reason: "r", confidence: "low" })), note: "" });
+  equal([score(t, reply(t.expectId)).success, score(t, reply(t.expectId)).top1], [true, true]);
+  equal([score(t, reply(other.id, "p99", t.expectId)).success, score(t, reply(other.id, t.expectId)).reasons], [false, ["a wrong page ranked first"]]);
+  const rt = { ...recap[0], shared: a.shared };
+  const good = { summary: "ok", observed: [`Opened ${rt.items[0].host}`], inferred: [], lastPage: { id: rt.lastId, title: "x" } };
+  equal(score(rt, good).success, true);
+  const outsideHost = a.shared.pages.find((p) => !rt.own.some((o) => o.host === p.host)).host;
+  equal(score(rt, { ...good, observed: [`Read ${outsideHost}`] }).success, false);
+  equal(score(rt, { ...good, lastPage: { id: "e1", title: "x" } }).success, false);
+});
+
+test("B15 a run on real history: preview, consent for each run, excluded data never used, tasks saved without addresses, Resume keeps them", async () => {
+  const pages = [...urlsOf(TITLES), ["https://bank.example.com/accounts?id=1", "Secret bank statement for the household"]];
+  const { app, db, call, client } = await historyApp(pages, { excluded: ["bank.example.com"] });
+  const preview = await call("benchPreview");
+  equal([preview.mode, preview.count, preview.titles.length, preview.requests], ["history", 14, 8, 24]);
+  ok(!JSON.stringify(preview).includes("bank") && !JSON.stringify(preview).includes("https://"));
+  equal(client.prompts.length, 0); // looking sends nothing
+  const refused = await app.handle({ type: "benchStart", ...AB });
+  equal([refused.ok, /accept/.test(refused.error)], [false, true]);
+  equal(client.prompts.length, 0);
+  await call("benchStart", { ...AB, accept: true });
+  await app.benchmark.idle();
+  const st = await call("benchStatus");
+  equal([st.state, st.rows.length, st.data, st.rows.filter((r) => r.success).length > 0], ["done", 24, { mode: "history", pageCount: 14 }, true]);
+  equal(st.rows.map((r) => r.task).slice(0, 4), ["S1", "S1", "S2", "S2"]); // alternating, the same tasks for both models
+  ok(client.prompts.length === 24 && client.prompts.every((p) => !/bank|Secret bank|https?:\/\/|\/private|secret\d/.test(p)));
+  ok(client.prompts.some((p) => p.includes("Rust ownership")));
+  ok(st.markdown.includes("Data: your browsing history (14 pages), tasks generated from it"));
+  ok(!JSON.stringify(st).includes("https://") && st.taskList.length === 12 && st.taskList.every((t) => t.expected));
+  const saved = await db.get("meta", "benchmark");
+  ok(!JSON.stringify(saved).includes("https://") && !JSON.stringify(saved).includes("bank") && saved.data.tasks.length === 12);
+  equal(await (async () => { const g = await app.handle({ type: "benchStart", ...AB }); return g.ok; })(), false); // consent is never remembered
+  // a worker that died mid-run: Resume uses the saved tasks, not new ones, and does not repeat finished work
+  const rows = saved.rows.slice(0, 5);
+  await db.commit([{ store: "meta", put: { ...saved, state: "running", heartbeat: Date.now() - 120_000, finishedAt: null, rows } }]);
+  const again = echoClient();
+  const second = createApp(fakeChrome().chrome, db, { ai: again, benchPauseMs: 0, clock, aiWaits: { first: () => 5000, idle: 5000 } });
+  await second.handle({ type: "benchResume" });
+  await second.benchmark.idle();
+  const after = (await second.handle({ type: "benchStatus" })).data;
+  equal([after.state, after.rows.length, again.prompts.length], ["done", 24, 19]);
+  equal(after.taskList, st.taskList);
+  ok(again.prompts.every((p) => !p.includes("bank")));
+});
+
+test("B16 paused recording is refused; too little history falls back to the sample data", async () => {
+  const { app, call, client } = await historyApp(urlsOf(TITLES));
+  await call("settings", { paused: true });
+  for (const type of ["benchPreview", "benchStart"]) {
+    const r = await app.handle({ type, ...AB, accept: true });
+    equal([r.ok, /paused/.test(r.error)], [false, true]);
+  }
+  equal(client.prompts.length, 0);
+  await call("settings", { paused: false });
+  // fewer than 12 usable pages
+  const few = await historyApp(urlsOf(TITLES.slice(0, 5)));
+  const p = await few.call("benchPreview");
+  equal([p.mode, p.count, p.titles], ["sample", 5, []]);
+  await few.call("benchStart", AB); // no acceptance needed: nothing of theirs is sent
+  await few.app.benchmark.idle();
+  const st = await few.call("benchStatus");
+  equal([st.state, st.rows.length, st.data.mode], ["done", 24, "sample"]);
+  ok(st.markdown.includes("sample data") && few.client.prompts.length === 24 && few.client.prompts.every((q) => !/Rust|Sourdough|site\d/.test(q)));
 });

@@ -332,8 +332,25 @@ export function createAiFeatures({ ai, db, rec, now, clock, view, history, keysO
     return { summary: value.summary, observed: value.observed, inferred: value.inferred, lastPage: page(value.lastPage.id) };
   }
 
+  /**
+   * The person's history as the product would send it, for the benchmark: the same redaction (excluded sites,
+   * web pages only, shortened titles, cap), nothing while recording is paused. Leaves nothing the device.
+   */
+  async function benchSource() {
+    if ((await rec.getSettings()).paused) return { paused: true, pages: [], spaces: [] };
+    const pages = (await plan("search", { q: "" })).items;
+    const spaces = [];
+    const all = (await db.getAll("workspaces")).filter((w) => !w.deletedAt).sort((x, y) => (y.lastUsedAt ?? 0) - (x.lastUsedAt ?? 0)).slice(0, 20);
+    for (const w of all) {
+      const items = (await plan("recap", { id: w.id })).items;
+      if (items.length) spaces.push({ items });
+    }
+    return { paused: false, pages, spaces };
+  }
+
   return {
     run,
+    benchSource,
     handlers: {
       aiTestKey: testKey,
       aiStatus: status,

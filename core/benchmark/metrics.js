@@ -77,5 +77,6 @@ export const HEADERS = ["Model", "Success (all tasks)", "Success (answered only)
 export function toMarkdown(result) {
   const lines = [`| ${HEADERS.join(" | ")} |`, `|${HEADERS.map(() => "---").join("|")}|`];
   for (const r of tableRows(result)) lines.push(`| ${r.cells.join(" | ")} |`);
+  if (result.data) lines.push("", result.data.mode === "history" ? `Data: your browsing history (${result.data.pageCount} pages), tasks generated from it` : "Data: sample data (a made-up set of 40 pages; there was too little browsing history)");
   return lines.join("\n");
 }

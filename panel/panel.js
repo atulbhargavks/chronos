@@ -459,7 +459,7 @@ function renderBenchControls() {
     fill($("#benchB"), AI.benchmarkModels[1]);
   }
   const n = TASKS.length * 2;
-  $("#benchNote").textContent = `Uses made-up sample data only, not your browsing. Sends about ${n} requests to Google (up to ${n * 2} if retries are needed).`;
+  $("#benchNote").textContent = `Runs on your own browsing history (titles and sites only, as for the other AI features). Sends about ${n} requests to Google, each with your page list (up to ${n * 2} if retries are needed). You review and accept what is sent for every run. If there is too little history it uses a made-up sample instead.`;
   $("#benchRun").disabled = !ai.hasKey || bench?.state === "running";
 }
 let benchTouched = false;
@@ -513,7 +513,30 @@ async function pollBench() {
 }
 $("#benchRun").addEventListener("click", run(async () => {
   if ($("#benchA").value === $("#benchB").value) throw new Notice("Choose two different models.");
-  renderBench(await send({ type: "benchStart", a: $("#benchA").value, b: $("#benchB").value }));
+  // Show exactly what would go to Google first; the acceptance is for this run only and is not stored.
+  const p = await send({ type: "benchPreview" });
+  const box = el("div", undefined, { className: "ai" });
+  const go = (accept) => async () => {
+    $("#benchPreview").replaceChildren();
+    renderBench(await send({ type: "benchStart", a: $("#benchA").value, b: $("#benchB").value, accept }));
+  };
+  if (p.mode === "history") {
+    box.append(
+      el("b", `What will be sent: ${p.count} of your pages`),
+      el("p", `Each of the ${p.requests} requests carries your list of page titles and sites (never addresses, paths or searches), as the Search feature does. Excluded sites are left out. A few titles, as examples:`),
+      bullets(p.titles),
+      button("Accept and run", go(true)),
+      button("Not now", () => $("#benchPreview").replaceChildren())
+    );
+  } else {
+    box.append(
+      el("b", "Not enough browsing history yet"),
+      el("p", `There are only ${p.count} usable pages, so the benchmark would use a made-up sample (nothing of yours is sent). Browse a little more for a run on your own history.`),
+      button("Run with sample data", go(false)),
+      button("Not now", () => $("#benchPreview").replaceChildren())
+    );
+  }
+  $("#benchPreview").replaceChildren(box);
 }));
 $("#benchA").addEventListener("change", () => (benchTouched = true));
 $("#benchB").addEventListener("change", () => (benchTouched = true));

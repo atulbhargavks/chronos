@@ -164,7 +164,7 @@ export function createApp(chrome, db, options = {}) {
     clock: options.clock ?? (() => performance.now()), waits: options.aiWaits,
   });
 
-  const bench = createBenchmark({ ai: options.ai, db, clock: options.clock ?? (() => performance.now()), now: options.benchNow ?? (() => Date.now()), pauseMs: options.benchPauseMs, waits: options.aiWaits, keepAlive: () => chrome.runtime?.getPlatformInfo?.(), heartbeatMs: options.benchHeartbeatMs });
+  const bench = createBenchmark({ source: features.benchSource, ai: options.ai, db, clock: options.clock ?? (() => performance.now()), now: options.benchNow ?? (() => Date.now()), pauseMs: options.benchPauseMs, waits: options.aiWaits, keepAlive: () => chrome.runtime?.getPlatformInfo?.(), heartbeatMs: options.benchHeartbeatMs });
   const handlers = {
     ...features.handlers,
     ...bench.handlers,

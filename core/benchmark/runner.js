@@ -3,7 +3,8 @@ import { UserError, mask } from "../errors.js";
 import { check } from "../validate.js";
 import { runValidated } from "../aischemas.js";
 import { PRODUCT } from "../aifeatures.js";
-import { TASKS, buildTask, schemaFor, score } from "./tasks.js";
+import { TASKS, buildTask, schemaFor, score, expectation } from "./tasks.js";
+import { generateTasks } from "./real.js";
 import { toMarkdown, tableRows } from "./metrics.js";
 
 const sleep = (ms, signal) =>
@@ -77,16 +78,37 @@ const schedule = (tasks, models) => tasks.flatMap((task) => models.map((model) =
 
 /**
  * The benchmark: the 12 tasks, alternating model A and model B, one request flow at a time, with a pause between.
- * It sends only the made-up fixture. It does not read browsing history, Test mode, the pause setting or consent.
+ * It uses the person's own history (accepted for each run) or, with too little of it, the made-up sample. It ignores Test mode.
  * It runs in the worker with its own keep-alive and heartbeat, so it does not depend on the panel being open.
  */
-export function createBenchmark({ ai, db, clock = () => performance.now(), now = () => Date.now(), pauseMs = AI.benchmarkPauseMs, waits, tasks = TASKS, keepAlive = () => {}, heartbeatMs = 20_000, staleMs = 60_000 }) {
+export function createBenchmark({ ai, db, source, clock = () => performance.now(), now = () => Date.now(), pauseMs = AI.benchmarkPauseMs, waits, tasks = TASKS, keepAlive = () => {}, heartbeatMs = 20_000, staleMs = 60_000 }) {
   let live = null; // { control, promise } while a run is going in this worker; set before anything is awaited
   const KEY = "benchmark";
   const load = async () => (await db.get("meta", KEY)) ?? null;
   const store = (state) => db.commit([{ store: "meta", put: { id: KEY, ...state } }]);
-  const view = (saved, state) => ({ ...saved, state, live: !!live, table: tableRows(saved).map((r) => ({ model: r.model, label: r.label, cells: r.cells })), markdown: toMarkdown(saved), total: tasks.length * saved.models.length });
+  /** The tasks of a saved run: the ones generated from history (kept with the run), or the sample set. */
+  const tasksOf = (saved) => (saved?.data?.mode === "history" ? saved.data.tasks.map((t) => ({ ...t, shared: saved.data.shared })) : tasks);
+  /** What the panel gets: no pages, only the task list with its expected answers. */
+  const view = (saved, state) => {
+    const { data, ...rest } = saved;
+    const list = tasksOf(saved);
+    const info = { mode: data?.mode ?? "sample", pageCount: data?.pageCount ?? 0 };
+    return {
+      ...rest, state, live: !!live, data: info,
+      taskList: list.map((t) => ({ id: t.id, kind: t.kind, hard: !!t.hard, note: t.note, question: t.question, expected: expectation(t) })),
+      table: tableRows({ ...saved, data: info }).map((r) => ({ model: r.model, label: r.label, cells: r.cells })),
+      markdown: toMarkdown({ ...saved, data: info }), total: list.length * saved.models.length,
+    };
+  };
 
+  /** Pick the data: the person's own history when there is enough of it, else the made-up sample. */
+  async function prepare() {
+    const src = source ? await source() : { paused: false, pages: [], spaces: [] };
+    if (src.paused) throw new UserError("Recording is paused, so nothing is sent to AI.");
+    const made = generateTasks(src);
+    if (!made) return { mode: "sample", pageCount: src.pages.length, tasks, shared: null, titles: [] };
+    return { mode: "history", pageCount: src.pages.length, tasks: made.tasks, shared: made.shared, titles: src.pages.slice(-8).map((p) => p.title) };
+  }
   async function status() {
     const saved = await load();
     if (!saved) return { state: "none", tasks: tasks.length, requests: tasks.length * 2 };
@@ -105,6 +127,7 @@ export function createBenchmark({ ai, db, clock = () => performance.now(), now =
 
   /** Go through every task not yet done, in the alternating order. */
   function launch(initial) {
+    const list = tasksOf(initial);
     const control = new AbortController();
     let state = initial;
     const save = async (patch) => store((state = { ...state, ...patch, heartbeat: now() }));
@@ -117,10 +140,10 @@ export function createBenchmark({ ai, db, clock = () => performance.now(), now =
     const promise = (async () => {
       try {
         const done = doneKeys(state.rows);
-        for (const { task, model } of schedule(tasks, state.models)) {
+        for (const { task, model } of schedule(list, state.models)) {
           if (done.has(`${task.id}|${model}`)) continue;
           if (control.signal.aborted) throw new DOMException("Aborted", "AbortError");
-          await save({ state: "running", progress: { model, done: state.rows.length, total: tasks.length * state.models.length, task: task.id } });
+          await save({ state: "running", progress: { model, done: state.rows.length, total: list.length * state.models.length, task: task.id } });
           const row = await runOne({ client: ai, model, task, signal: control.signal, clock, waits });
           await save({ rows: [...state.rows, row] });
           await sleep(pauseMs, control.signal);
@@ -145,7 +168,11 @@ export function createBenchmark({ ai, db, clock = () => performance.now(), now =
       const models = [m.a, m.b];
       if (models.some((id) => !AI.models.some((x) => x.id === id))) throw new UserError("Choose two of the listed models.");
       if (models[0] === models[1]) throw new UserError("Choose two different models.");
-      const initial = { state: "running", models, startedAt: now(), finishedAt: null, heartbeat: now(), progress: { model: models[0], done: 0, total: tasks.length * 2 }, rows: [] };
+      const data = await prepare();
+      // Real browsing leaves the device only after the person has seen what and said yes, for this run only.
+      if (data.mode === "history" && !m.accept) throw new UserError("Please review what will be sent, and accept it, first.");
+      const { titles, ...kept } = data;
+      const initial = { state: "running", models, startedAt: now(), finishedAt: null, heartbeat: now(), progress: { model: models[0], done: 0, total: data.tasks.length * 2 }, data: kept.mode === "history" ? kept : { mode: "sample", pageCount: kept.pageCount }, rows: [] };
       await store(initial);
       live = launch(initial);
     } catch (err) {
@@ -163,6 +190,7 @@ export function createBenchmark({ ai, db, clock = () => performance.now(), now =
       const saved = await load();
       if (!saved || saved.state === "done" || saved.state === "none") throw new UserError("There is no unfinished benchmark to resume.");
       if (saved.state === "cancelled") throw new UserError("That run was cancelled. Start a new one.");
+      if ((await source?.())?.paused) throw new UserError("Recording is paused, so nothing is sent to AI.");
       live = launch({ ...saved, state: "running", finishedAt: null, heartbeat: now() });
     } catch (err) {
       live = null;
@@ -178,6 +206,11 @@ export function createBenchmark({ ai, db, clock = () => performance.now(), now =
       benchStart: start,
       benchResume: resume,
       benchStatus: status,
+      /** What a run would send, for the person to accept. Nothing leaves the device here. */
+      async benchPreview() {
+        const d = await prepare();
+        return { mode: d.mode, count: d.pageCount, titles: d.titles, tasks: d.tasks.length, requests: d.tasks.length * 2 };
+      },
       async benchCancel() {
         live?.control?.abort();
         await live?.promise;
